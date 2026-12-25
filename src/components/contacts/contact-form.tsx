@@ -103,6 +103,9 @@ export function ContactForm({
           ? { contact: existing, exact: isExactMatch(existing, value) }
           : null,
       );
+    } catch {
+      // Only a hint while typing; the unique index still guards the save.
+      setDupMatch(null);
     } finally {
       setCheckingDup(false);
     }
@@ -224,7 +227,7 @@ export function ContactForm({
             supabase,
             accountId,
             phone.trim(),
-          );
+          ).catch(() => null);
           if (existing) setDupMatch({ contact: existing, exact: true });
         }
         return;

@@ -32,7 +32,8 @@ export interface ExistingContact {
 
 /**
  * Find an existing contact in `accountId` whose phone matches `phone`,
- * or null.
+ * or null. Throws when the lookup fails: callers create a contact on
+ * null, so a failed read must not look like "nobody has this number".
  */
 export async function findExistingContact(
   db: SupabaseClient,
@@ -48,7 +49,8 @@ export async function findExistingContact(
     .eq("account_id", accountId)
     .in("phone_normalized", phoneVariants(normalized));
 
-  if (error || !data) return null;
+  if (error) throw new Error(`contact lookup by phone failed: ${error.message}`);
+  if (!data) return null;
 
   return pickBestPhoneMatch(data as ExistingContact[], phone);
 }
