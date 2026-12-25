@@ -5,6 +5,13 @@ const state = vi.hoisted(() => ({
   events: new Set<string>(),
   subs: new Map<string, Record<string, unknown>>(),
   orders: new Map<string, Record<string, unknown>>(),
+  failSubWrites: false,
+}));
+const endOld = vi.hoisted(() => vi.fn<(id: string) => Promise<void>>());
+
+vi.mock("@/lib/commercial/razorpay", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/commercial/razorpay")>()),
+  endSupersededRazorpaySubscription: endOld,
 }));
 
 vi.mock("@/lib/commercial/admin-client", () => ({
@@ -12,6 +19,14 @@ vi.mock("@/lib/commercial/admin-client", () => ({
     from: (table: string) => {
       if (table === "billing_webhook_events") {
         return {
+          select: () => ({
+            eq: (_col: string, val: string) => ({
+              maybeSingle: async () => ({
+                data: state.events.has(val) ? { id: val } : null,
+                error: null,
+              }),
+            }),
+          }),
           insert: async (row: { provider_event_id: string }) => {
             if (state.events.has(row.provider_event_id)) {
               return { error: { code: "23505", message: "duplicate key" } };
@@ -33,6 +48,7 @@ vi.mock("@/lib/commercial/admin-client", () => ({
             }),
           }),
           upsert: async (row: Record<string, unknown>) => {
+            if (state.failSubWrites) return { error: { code: "57014", message: "timeout" } };
             const key = String(row.account_id);
             const prev = state.subs.get(key) ?? {};
             state.subs.set(key, { ...prev, ...row });
@@ -100,6 +116,10 @@ describe("POST /api/billing/webhook", () => {
     state.events.clear();
     state.subs.clear();
     state.orders.clear();
+    state.failSubWrites = false;
+    endOld.mockReset().mockResolvedValue(undefined);
+    vi.stubEnv("RAZORPAY_KEY_ID", "rzp_test_key");
+    vi.stubEnv("RAZORPAY_KEY_SECRET", "rzp_test_secret");
   });
 
   afterEach(() => {
@@ -176,5 +196,106 @@ describe("POST /api/billing/webhook", () => {
     expect(res.status).toBe(200);
     expect(state.orders.get("order_1")?.status).toBe("paid");
     expect(state.subs.get("acc-starter")?.concierge_setup_unlocked).toBe(true);
+  });
+
+  function subscriptionEvent(
+    event: string,
+    id: string,
+    extra: { at?: number; end?: number; plan?: string } = {},
+  ) {
+    return {
+      event,
+      created_at: extra.at,
+      payload: {
+        subscription: {
+          entity: {
+            id,
+            current_end: extra.end,
+            notes: { account_id: "acc-1", plan_code: extra.plan ?? "growth", billing_cycle: "monthly" },
+          },
+        },
+      },
+    };
+  }
+
+  function currentRow(over: Record<string, unknown> = {}) {
+    state.subs.set("acc-1", {
+      account_id: "acc-1",
+      plan_code: "business",
+      billing_cycle: "monthly",
+      status: "active",
+      razorpay_subscription_id: "sub_new",
+      razorpay_event_at: null,
+      concierge_setup_unlocked: false,
+      ...over,
+    });
+  }
+
+  it("answers 500 and lets Razorpay's retry apply the event when a write fails", async () => {
+    const payload = subscriptionEvent("subscription.activated", "sub_1");
+    state.failSubWrites = true;
+    const failed = await POST(signedRequest(payload, "evt_retry"));
+    expect(failed.status).toBe(500);
+    expect(state.subs.has("acc-1")).toBe(false);
+
+    state.failSubWrites = false;
+    const retried = await POST(signedRequest(payload, "evt_retry"));
+    expect(await retried.json()).toMatchObject({ status: "ok" });
+    expect(state.subs.get("acc-1")?.status).toBe("active");
+  });
+
+  it("does not cancel the current plan when an older subscription ends", async () => {
+    currentRow();
+    await POST(signedRequest(subscriptionEvent("subscription.cancelled", "sub_old"), "evt_old"));
+    expect(state.subs.get("acc-1")).toMatchObject({
+      status: "active",
+      plan_code: "business",
+      razorpay_subscription_id: "sub_new",
+    });
+  });
+
+  it("moves to a newly paid subscription and ends the one it replaces", async () => {
+    currentRow({ cancel_at_period_end: true });
+    await POST(
+      signedRequest(subscriptionEvent("subscription.activated", "sub_3", { plan: "agency" }), "evt_up"),
+    );
+    expect(endOld).toHaveBeenCalledExactlyOnceWith("sub_new");
+    expect(state.subs.get("acc-1")).toMatchObject({
+      plan_code: "agency",
+      razorpay_subscription_id: "sub_3",
+      cancel_at_period_end: false,
+    });
+  });
+
+  it("keeps the old subscription on record until Razorpay confirms it ended", async () => {
+    currentRow();
+    endOld.mockRejectedValueOnce(new Error("network"));
+    const payload = subscriptionEvent("subscription.activated", "sub_3");
+    expect((await POST(signedRequest(payload, "evt_up2"))).status).toBe(500);
+    expect(state.subs.get("acc-1")?.razorpay_subscription_id).toBe("sub_new");
+    expect((await POST(signedRequest(payload, "evt_up2"))).status).toBe(200);
+    expect(endOld).toHaveBeenCalledTimes(2);
+    expect(state.subs.get("acc-1")?.razorpay_subscription_id).toBe("sub_3");
+  });
+
+  it("ignores an event older than the last one applied", async () => {
+    currentRow();
+    await POST(signedRequest(subscriptionEvent("subscription.charged", "sub_new", { at: 2_000 }), "evt_a"));
+    await POST(signedRequest(subscriptionEvent("subscription.halted", "sub_new", { at: 1_000 }), "evt_b"));
+    expect(state.subs.get("acc-1")?.status).toBe("active");
+  });
+
+  it("keeps the known period end when an event does not carry one", async () => {
+    currentRow({ current_period_end: "2027-01-01T00:00:00.000Z" });
+    await POST(signedRequest(subscriptionEvent("subscription.pending", "sub_new"), "evt_p"));
+    expect(state.subs.get("acc-1")).toMatchObject({
+      status: "past_due",
+      current_period_end: "2027-01-01T00:00:00.000Z",
+    });
+  });
+
+  it("leaves a trial alone when an unpaid checkout is cancelled", async () => {
+    await POST(signedRequest(subscriptionEvent("subscription.cancelled", "sub_x"), "evt_x"));
+    expect(state.subs.has("acc-1")).toBe(false);
   });
 });
