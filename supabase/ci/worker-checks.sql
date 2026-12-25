@@ -99,6 +99,18 @@ BEGIN
     RAISE EXCEPTION 'an event that keeps killing its worker was not set aside';
   END IF;
 
+  -- assign_conversation_round_robin: whoever has the fewest open chats and
+  -- may answer; a chat somebody already has stays with them.
+  UPDATE conversations SET assigned_agent_id = v_owner WHERE id = 'd0000000-0000-4000-8000-000000000002';
+  IF assign_conversation_round_robin(v_acc, 'c0000000-0000-4000-8000-000000000001') IS DISTINCT FROM v_agent THEN
+    RAISE EXCEPTION 'round robin did not pick the member with the fewest open chats';
+  END IF;
+  UPDATE profiles SET account_role = 'viewer' WHERE user_id = v_agent;
+  IF assign_conversation_round_robin(v_acc, 'c0000000-0000-4000-8000-000000000002') IS DISTINCT FROM v_owner
+     OR assign_conversation_round_robin(v_acc, 'c0000000-0000-4000-8000-000000000001') IS DISTINCT FROM v_owner THEN
+    RAISE EXCEPTION 'round robin gave a chat to a viewer or took one from its owner';
+  END IF;
+
   RAISE NOTICE 'worker checks passed';
 END;
 $$;
