@@ -7,7 +7,7 @@ import { useAuth } from "@/hooks/use-auth";
 import { notificationsAccountFilter } from "@/lib/notifications/unread-count";
 import type { Notification } from "@/types";
 import { motion } from "motion/react";
-import { Bell, CheckCheck, UserPlus } from "lucide-react";
+import { Bell, CheckCheck, UserPlus, Clock, Handshake, ShieldAlert } from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Skeleton } from "@/components/dashboard/skeleton";
@@ -23,6 +23,9 @@ import { notificationText } from "@/lib/notifications/notification-text";
 // (conversation_assigned) but this keeps future types a one-line add.
 const TYPE_ICON: Record<Notification["type"], typeof Bell> = {
   conversation_assigned: UserPlus,
+  deal_stalled: Handshake,
+  chat_unanswered: Clock,
+  number_quality: ShieldAlert,
 };
 
 export default function NotificationsPage() {

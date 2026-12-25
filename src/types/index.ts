@@ -207,7 +207,12 @@ export interface Conversation {
 // Notifications (migration 027)
 // ============================================================
 
-export type NotificationType = 'conversation_assigned';
+export type NotificationType =
+  | 'conversation_assigned'
+  // Raised by the SLA scan and the number-health check (migration 079).
+  | 'deal_stalled'
+  | 'chat_unanswered'
+  | 'number_quality';
 
 export interface Notification {
   id: string;
