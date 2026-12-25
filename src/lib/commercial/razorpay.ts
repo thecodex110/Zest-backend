@@ -50,6 +50,19 @@ function basicAuthHeader(keyId: string, keySecret: string): string {
   return `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString("base64")}`;
 }
 
+/** Razorpay answers in well under a second; a hung call must not hold a request open. */
+const RAZORPAY_TIMEOUT_MS = 10_000;
+
+/** A non-2xx answer from Razorpay. `status` tells a permanent 4xx from a retryable 5xx. */
+export class RazorpayApiError extends Error {
+  readonly status: number;
+  constructor(status: number, body: string) {
+    super(`Razorpay API ${status}: ${body.slice(0, 300)}`);
+    this.name = "RazorpayApiError";
+    this.status = status;
+  }
+}
+
 async function razorpayRequest<T>(
   path: string,
   init: { method: "POST" | "GET"; body?: Record<string, unknown> },
@@ -66,11 +79,11 @@ async function razorpayRequest<T>(
       "Content-Type": "application/json",
     },
     body: init.body ? JSON.stringify(init.body) : undefined,
+    signal: AbortSignal.timeout(RAZORPAY_TIMEOUT_MS),
   });
 
   if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`Razorpay API ${res.status}: ${errText.slice(0, 300)}`);
+    throw new RazorpayApiError(res.status, await res.text().catch(() => ""));
   }
 
   return (await res.json()) as T;
@@ -119,6 +132,45 @@ export async function cancelRazorpaySubscription(
       cancel_at_cycle_end: cancelAtCycleEnd ? 1 : 0,
     },
   });
+}
+
+/** States in which Razorpay will not charge the customer again. */
+const NON_BILLING_STATES = new Set(["created", "cancelled", "completed", "expired"]);
+
+/**
+ * Stop a subscription that a newer one has replaced, so the customer is
+ * not billed for both. Safe to repeat: a subscription that has already
+ * ended (or that this Razorpay account does not know) counts as done.
+ * Throws only when Razorpay could not be reached or may still bill it.
+ */
+export async function endSupersededRazorpaySubscription(
+  subscriptionId: string,
+): Promise<void> {
+  try {
+    await cancelRazorpaySubscription(subscriptionId, false);
+    return;
+  } catch (cancelErr) {
+    if (!(cancelErr instanceof RazorpayApiError) || cancelErr.status >= 500) {
+      throw cancelErr;
+    }
+    try {
+      const sub = await razorpayRequest<{ status?: string }>(
+        `/subscriptions/${encodeURIComponent(subscriptionId)}`,
+        { method: "GET" },
+      );
+      if (NON_BILLING_STATES.has(sub.status ?? "")) return;
+    } catch (readErr) {
+      if (readErr instanceof RazorpayApiError && readErr.status < 500) {
+        console.error(
+          `[razorpay] superseded subscription ${subscriptionId} is unknown to this account; check it by hand:`,
+          readErr.message,
+        );
+        return;
+      }
+      throw readErr;
+    }
+    throw cancelErr;
+  }
 }
 
 /**
