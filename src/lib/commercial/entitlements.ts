@@ -78,10 +78,26 @@ export function entitlementErrorResponse(err: EntitlementError): NextResponse {
   );
 }
 
-function defaultTrialSubscription(accountId: string): AccountSubscriptionRow {
-  const trialEnds = new Date(
-    Date.now() + PLAN_DEFAULTS.trialDays * 24 * 60 * 60 * 1000,
-  ).toISOString();
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** The free trial runs from the day the account was created. */
+async function trialEndFromSignup(
+  db: SupabaseClient,
+  accountId: string,
+): Promise<string | null> {
+  const { data, error } = await db
+    .from("accounts")
+    .select("created_at")
+    .eq("id", accountId)
+    .maybeSingle();
+  if (error) throw new Error(`account lookup failed: ${error.message}`);
+  const createdAt = Date.parse(String(data?.created_at ?? ""));
+  if (!Number.isFinite(createdAt)) return null;
+  return new Date(createdAt + PLAN_DEFAULTS.trialDays * DAY_MS).toISOString();
+}
+
+/** What an account that never started a checkout is on. */
+function trialSubscription(accountId: string): AccountSubscriptionRow {
   return {
     account_id: accountId,
     plan_code: "growth",
@@ -89,13 +105,19 @@ function defaultTrialSubscription(accountId: string): AccountSubscriptionRow {
     billing_cycle: "monthly",
     razorpay_customer_id: null,
     razorpay_subscription_id: null,
-    trial_ends_at: trialEnds,
+    trial_ends_at: null,
     current_period_end: null,
     cancel_at_period_end: false,
     concierge_setup_unlocked: false,
   };
 }
 
+/**
+ * The account's plan as it stands now. A trial past its end date is
+ * reported as `expired`: nothing rewrites the row when a trial lapses.
+ *
+ * Throws when the plan cannot be read, rather than guessing one.
+ */
 export async function loadAccountSubscription(
   db: SupabaseClient,
   accountId: string,
@@ -107,11 +129,21 @@ export async function loadAccountSubscription(
     )
     .eq("account_id", accountId)
     .maybeSingle();
+  if (error) throw new Error(`subscription lookup failed: ${error.message}`);
 
-  if (error || !data || !isPlanId(String(data.plan_code))) {
-    return defaultTrialSubscription(accountId);
-  }
-  return data as AccountSubscriptionRow;
+  const row =
+    data && isPlanId(String(data.plan_code))
+      ? (data as AccountSubscriptionRow)
+      : trialSubscription(accountId);
+  if (row.status !== "trialing") return row;
+
+  const trialEndsAt = row.trial_ends_at ?? (await trialEndFromSignup(db, accountId));
+  const lapsed = trialEndsAt !== null && Date.parse(trialEndsAt) <= Date.now();
+  return {
+    ...row,
+    trial_ends_at: trialEndsAt,
+    status: lapsed ? "expired" : "trialing",
+  };
 }
 
 export interface AccountUsageSnapshot {
@@ -126,20 +158,20 @@ export interface AccountUsageSnapshot {
   enforcePlanLimits: boolean;
 }
 
+/** Throws on a failed count: reading it as 0 would lift the plan limit. */
 async function exactCount(
   db: SupabaseClient,
   table: string,
   apply: (q: ReturnType<ReturnType<SupabaseClient["from"]>["select"]>) => PromiseLike<{ count: number | null; error: unknown }>,
 ): Promise<number> {
-  try {
-    const { count, error } = await apply(
-      db.from(table).select("*", { count: "exact", head: true }),
-    );
-    if (error) return 0;
-    return count ?? 0;
-  } catch {
-    return 0;
+  const { count, error } = await apply(
+    db.from(table).select("*", { count: "exact", head: true }),
+  );
+  if (error) {
+    const message = (error as { message?: string }).message ?? String(error);
+    throw new Error(`usage count for ${table} failed: ${message}`);
   }
+  return count ?? 0;
 }
 
 export async function getAccountUsageSnapshot(
