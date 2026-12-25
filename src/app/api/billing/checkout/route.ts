@@ -4,7 +4,6 @@ import { requireRole, toErrorResponse } from "@/lib/auth/account";
 import { supabaseAdmin } from "@/lib/commercial/admin-client";
 import {
   PLAN_BY_ID,
-  PLAN_DEFAULTS,
   isConciergeSetupFree,
 } from "@/lib/commercial/plans";
 import {
@@ -47,6 +46,31 @@ export async function POST(request: Request) {
       );
     }
 
+    const { data: current, error: currentErr } = await supabaseAdmin()
+      .from("account_subscriptions")
+      .select("plan_code, billing_cycle, status, razorpay_subscription_id, cancel_at_period_end")
+      .eq("account_id", ctx.accountId)
+      .maybeSingle();
+    if (currentErr) {
+      console.error("[billing/checkout] read error:", currentErr.message);
+      return NextResponse.json({ error: "Failed to load subscription" }, { status: 500 });
+    }
+    if (
+      current?.razorpay_subscription_id &&
+      current.status === "active" &&
+      !current.cancel_at_period_end &&
+      current.plan_code === planCode &&
+      current.billing_cycle === billingCycle
+    ) {
+      return NextResponse.json(
+        {
+          error: `You are already on the ${plan.name} plan. It renews automatically.`,
+          code: "ALREADY_SUBSCRIBED",
+        },
+        { status: 409 },
+      );
+    }
+
     const totalCount = billingCycle === "annual" ? 5 : 60;
     const sub = await createRazorpaySubscription({
       planId: razorpayPlanId,
@@ -58,24 +82,9 @@ export async function POST(request: Request) {
       },
     });
 
-    const trialEndsAt = new Date(
-      Date.now() + PLAN_DEFAULTS.trialDays * 24 * 60 * 60 * 1000,
-    ).toISOString();
-
-    const admin = supabaseAdmin();
-    await admin.from("account_subscriptions").upsert(
-      {
-        account_id: ctx.accountId,
-        plan_code: planCode,
-        status: "trialing",
-        billing_cycle: billingCycle,
-        razorpay_subscription_id: sub.id,
-        trial_ends_at: trialEndsAt,
-        cancel_at_period_end: false,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: "account_id" },
-    );
+    // Nothing is saved yet: opening a payment link is not a purchase. The
+    // webhook moves the account to this plan once Razorpay confirms payment,
+    // and finds the account through the notes above.
 
     return NextResponse.json({
       subscriptionId: sub.id,

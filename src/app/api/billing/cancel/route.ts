@@ -17,7 +17,7 @@ export async function POST() {
 
     const { data: sub, error: readErr } = await admin
       .from("account_subscriptions")
-      .select("account_id, razorpay_subscription_id, status")
+      .select("account_id, razorpay_subscription_id, status, cancel_at_period_end")
       .eq("account_id", ctx.accountId)
       .maybeSingle();
 
@@ -29,14 +29,25 @@ export async function POST() {
       );
     }
 
-    if (!sub) {
+    if (!sub || sub.status === "canceled" || sub.status === "expired") {
       return NextResponse.json(
         { error: "No active paid subscription found for this workspace." },
         { status: 404 },
       );
     }
 
-    if (sub.razorpay_subscription_id && getRazorpayCredentials()) {
+    if (sub.razorpay_subscription_id && !sub.cancel_at_period_end) {
+      // Saying "canceled" while Razorpay keeps charging would be worse than failing.
+      if (!getRazorpayCredentials()) {
+        return NextResponse.json(
+          {
+            error:
+              "Razorpay is not configured in this environment, so the subscription could not be canceled. Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET.",
+            code: "BILLING_NOT_CONFIGURED",
+          },
+          { status: 503 },
+        );
+      }
       await cancelRazorpaySubscription(sub.razorpay_subscription_id, true);
     }
 
