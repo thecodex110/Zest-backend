@@ -1,0 +1,500 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+
+@custom-variant dark (&:is([data-mode="dark"] *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-surface: var(--surface);
+  --color-surface-muted: var(--surface-muted);
+  --color-text-primary: var(--text-primary);
+  --color-text-secondary: var(--text-secondary);
+  --color-text-tertiary: var(--text-tertiary);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-danger: var(--danger);
+  --color-info: var(--info);
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
+  --font-display: var(--font-marketing-sans);
+  --font-heading: var(--font-marketing-sans);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --color-card-2: var(--card-2);
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-soft: var(--primary-soft);
+  --color-primary-soft-2: var(--primary-soft-2);
+  --color-cta-bg: var(--cta-bg);
+  --color-cta-fg: var(--cta-fg);
+  --color-cta-hover: var(--cta-hover);
+  --color-signal: var(--signal);
+  --color-signal-soft: var(--signal-soft);
+  --color-status-good: var(--status-good);
+  --color-status-warning: var(--status-warning);
+  --color-status-serious: var(--status-serious);
+  --color-status-critical: var(--status-critical);
+  --shadow-soft-1: var(--shadow-1);
+  --shadow-soft-2: var(--shadow-2);
+  --radius-sm: 0.375rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.625rem;
+  --radius-xl: 0.875rem;
+  --radius-2xl: 1.125rem;
+  --radius-3xl: 1.375rem;
+  --radius-4xl: 999px;
+}
+
+/* ============================================================
+ * ZEST DESIGN SYSTEM — Yellow, Silver, Light Grey & Charcoal
+ *
+ *   Primary Yellow  #FFD426  | Hover   #F2C313 | Soft #FFF5CC
+ *   Silver          #E4E7EB  | Light Grey #F4F5F6 | White #FFFFFF
+ *   Primary Text    #17181A  | Secondary #62666D | Border #DADCE0
+ *   Dark Surface    #17181A
+ *
+ *   Green (#15803D) & Red (#DC2626) reserved strictly for meaningful
+ *   success and error feedback. No dominant blue accent anywhere.
+ * ============================================================ */
+
+:root,
+html[data-mode="light"] {
+  --background: #F4F5F6;
+  --surface: #FFFFFF;
+  --surface-muted: #E4E7EB;
+  --border: #DADCE0;
+  --input: #DADCE0;
+  --text-primary: #17181A;
+  --text-secondary: #62666D;
+  --text-tertiary: #62666D;
+  --success: #15803D;
+  --warning: #B45309;
+  --danger: #DC2626;
+  --info: #17181A;
+
+  --foreground: #17181A;
+  --card: #FFFFFF;
+  --card-2: #E4E7EB;
+  --card-foreground: #17181A;
+  --popover: #FFFFFF;
+  --popover-foreground: #17181A;
+  --secondary: #E4E7EB;
+  --secondary-foreground: #17181A;
+  --muted: #E4E7EB;
+  --muted-foreground: #62666D;
+  --accent: #FFF5CC;
+  --accent-foreground: #17181A;
+  --destructive: #DC2626;
+
+  --signal: #FFD426;
+  --signal-soft: #FFF5CC;
+
+  --chart-1: #17181A;
+  --chart-2: #FFD426;
+  --chart-3: #62666D;
+  --chart-4: #B8BCC2;
+  --chart-5: #E4E7EB;
+  --radius: 0.625rem;
+
+  --sidebar: #F4F5F6;
+  --sidebar-foreground: #17181A;
+  --sidebar-accent: #FFF5CC;
+  --sidebar-accent-foreground: #17181A;
+  --sidebar-border: #DADCE0;
+
+  --status-good: #15803D;
+  --status-warning: #B45309;
+  --status-serious: #C2410C;
+  --status-critical: #DC2626;
+
+  --shadow-1: 0 1px 2px rgba(23, 24, 26, 0.05), 0 1px 1px rgba(23, 24, 26, 0.02);
+  --shadow-2: 0 20px 44px -16px rgba(23, 24, 26, 0.12), 0 4px 12px -2px rgba(23, 24, 26, 0.04);
+}
+
+html[data-mode="dark"] {
+  --background: #111214;
+  --surface: #17181A;
+  --surface-muted: #232529;
+  --border: #2F3238;
+  --input: #2F3238;
+  --text-primary: #F4F5F6;
+  --text-secondary: #A6AAB1;
+  --text-tertiary: #8B9098;
+  --success: #22C55E;
+  --warning: #F59E0B;
+  --danger: #EF4444;
+  --info: #E4E7EB;
+
+  --foreground: #F4F5F6;
+  --card: #17181A;
+  --card-2: #232529;
+  --card-foreground: #F4F5F6;
+  --popover: #17181A;
+  --popover-foreground: #F4F5F6;
+  --secondary: #232529;
+  --secondary-foreground: #F4F5F6;
+  --muted: #232529;
+  --muted-foreground: #A6AAB1;
+  --accent: rgba(255, 212, 38, 0.14);
+  --accent-foreground: #FFD426;
+  --destructive: #EF4444;
+
+  --signal: #FFD426;
+  --signal-soft: rgba(255, 212, 38, 0.14);
+
+  --chart-1: #FFD426;
+  --chart-2: #E4E7EB;
+  --chart-3: #8B9098;
+  --chart-4: #4A4E57;
+  --chart-5: #2F3238;
+  --radius: 0.625rem;
+
+  --sidebar: #131416;
+  --sidebar-foreground: #F4F5F6;
+  --sidebar-accent: rgba(255, 212, 38, 0.14);
+  --sidebar-accent-foreground: #FFD426;
+  --sidebar-border: #282B30;
+
+  --status-good: #22C55E;
+  --status-warning: #F59E0B;
+  --status-serious: #FB923C;
+  --status-critical: #EF4444;
+
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.45), 0 1px 1px rgba(0, 0, 0, 0.25);
+  --shadow-2: 0 20px 44px -14px rgba(0, 0, 0, 0.65), 0 4px 12px -2px rgba(0, 0, 0, 0.35);
+}
+
+/* ---- ACCENT: Default Zest (Yellow + Silver + Charcoal) ---- */
+
+:root,
+html[data-theme="zest"] {
+  --primary: #17181A;
+  --primary-foreground: #FFFFFF;
+  --primary-hover: #2B2D31;
+  --primary-soft: #FFF5CC;
+  --primary-soft-2: #FFE885;
+  --cta-bg: #FFD426;
+  --cta-fg: #17181A;
+  --cta-hover: #F2C313;
+  --badge-bg: #FFF5CC;
+  --badge-fg: #17181A;
+  --badge-border: #F2C313;
+  --ring: #17181A;
+  --chart-1: #17181A;
+  --chart-2: #FFD426;
+  --sidebar-primary: #FFD426;
+  --sidebar-primary-foreground: #17181A;
+  --sidebar-ring: #17181A;
+}
+
+html[data-mode="dark"]:not([data-theme]),
+html[data-mode="dark"][data-theme="zest"] {
+  --primary: #FFD426;
+  --primary-foreground: #17181A;
+  --primary-hover: #F2C313;
+  --primary-soft: rgba(255, 212, 38, 0.14);
+  --primary-soft-2: rgba(255, 212, 38, 0.24);
+  --cta-bg: #FFD426;
+  --cta-fg: #17181A;
+  --cta-hover: #F2C313;
+  --badge-bg: rgba(255, 212, 38, 0.14);
+  --badge-fg: #FFD426;
+  --badge-border: rgba(255, 212, 38, 0.35);
+  --ring: #FFD426;
+  --chart-1: #FFD426;
+  --chart-2: #E4E7EB;
+  --sidebar-primary: #FFD426;
+  --sidebar-primary-foreground: #17181A;
+  --sidebar-ring: #FFD426;
+}
+
+/* ---- Alternate user-selectable workspace themes preserved intact ---- */
+
+html[data-theme="emerald"] {
+  --primary: #128C7E;
+  --primary-foreground: #FFFFFF;
+  --primary-hover: #0E7367;
+  --primary-soft: #E6F4F1;
+  --primary-soft-2: #CCE9E3;
+  --cta-bg: var(--primary);
+  --cta-fg: var(--primary-foreground);
+  --cta-hover: var(--primary-hover);
+  --badge-bg: var(--primary-soft);
+  --badge-fg: var(--primary);
+  --badge-border: color-mix(in srgb, var(--primary) 22%, transparent);
+  --ring: #128C7E;
+  --chart-1: #128C7E;
+  --chart-2: #16A34A;
+  --sidebar-primary: #128C7E;
+  --sidebar-primary-foreground: #FFFFFF;
+  --sidebar-ring: #128C7E;
+}
+
+html[data-mode="dark"][data-theme="emerald"] {
+  --primary: #25D3A5;
+  --primary-foreground: #0B0D0E;
+  --primary-hover: #1FB88F;
+  --primary-soft: #0F2A25;
+  --primary-soft-2: #163B34;
+  --cta-bg: var(--primary);
+  --cta-fg: var(--primary-foreground);
+  --cta-hover: var(--primary-hover);
+  --badge-bg: var(--primary-soft);
+  --badge-fg: var(--primary);
+  --badge-border: color-mix(in srgb, var(--primary) 30%, transparent);
+  --ring: #25D3A5;
+  --chart-1: #25D3A5;
+  --chart-2: #22C55E;
+  --sidebar-primary: #25D3A5;
+  --sidebar-primary-foreground: #0B0D0E;
+  --sidebar-ring: #25D3A5;
+}
+
+html[data-theme="violet"] {
+  --primary: oklch(0.526 0.247 293);
+  --primary-foreground: oklch(0.985 0 0);
+  --primary-hover: oklch(0.6 0.22 293);
+  --primary-soft: oklch(0.526 0.247 293 / 0.12);
+  --primary-soft-2: oklch(0.526 0.247 293 / 0.2);
+  --cta-bg: var(--primary);
+  --cta-fg: var(--primary-foreground);
+  --cta-hover: var(--primary-hover);
+  --badge-bg: var(--primary-soft);
+  --badge-fg: var(--primary);
+  --badge-border: oklch(0.526 0.247 293 / 0.25);
+  --ring: oklch(0.526 0.247 293);
+  --chart-1: oklch(0.526 0.247 293);
+  --sidebar-primary: oklch(0.526 0.247 293);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-ring: oklch(0.526 0.247 293);
+}
+
+html[data-theme="cobalt"] {
+  --primary: oklch(0.585 0.2 254);
+  --primary-foreground: oklch(0.985 0 0);
+  --primary-hover: oklch(0.66 0.18 254);
+  --primary-soft: oklch(0.585 0.2 254 / 0.12);
+  --primary-soft-2: oklch(0.585 0.2 254 / 0.22);
+  --cta-bg: var(--primary);
+  --cta-fg: var(--primary-foreground);
+  --cta-hover: var(--primary-hover);
+  --badge-bg: var(--primary-soft);
+  --badge-fg: var(--primary);
+  --badge-border: oklch(0.585 0.2 254 / 0.25);
+  --ring: oklch(0.585 0.2 254);
+  --chart-1: oklch(0.585 0.2 254);
+  --chart-2: oklch(0.7 0.15 220);
+  --sidebar-primary: oklch(0.585 0.2 254);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-ring: oklch(0.585 0.2 254);
+}
+
+html[data-theme="amber"] {
+  --primary: oklch(0.745 0.16 65);
+  --primary-foreground: oklch(0.18 0.03 65);
+  --primary-hover: oklch(0.8 0.15 65);
+  --primary-soft: oklch(0.745 0.16 65 / 0.12);
+  --primary-soft-2: oklch(0.745 0.16 65 / 0.22);
+  --cta-bg: var(--primary);
+  --cta-fg: var(--primary-foreground);
+  --cta-hover: var(--primary-hover);
+  --badge-bg: var(--primary-soft);
+  --badge-fg: var(--primary);
+  --badge-border: oklch(0.745 0.16 65 / 0.25);
+  --ring: oklch(0.745 0.16 65);
+  --chart-1: oklch(0.745 0.16 65);
+  --chart-2: oklch(0.7 0.15 35);
+  --sidebar-primary: oklch(0.745 0.16 65);
+  --sidebar-primary-foreground: oklch(0.18 0.03 65);
+  --sidebar-ring: oklch(0.745 0.16 65);
+}
+
+html[data-theme="rose"] {
+  --primary: oklch(0.645 0.22 16);
+  --primary-foreground: oklch(0.985 0 0);
+  --primary-hover: oklch(0.71 0.2 16);
+  --primary-soft: oklch(0.645 0.22 16 / 0.12);
+  --primary-soft-2: oklch(0.645 0.22 16 / 0.22);
+  --cta-bg: var(--primary);
+  --cta-fg: var(--primary-foreground);
+  --cta-hover: var(--primary-hover);
+  --badge-bg: var(--primary-soft);
+  --badge-fg: var(--primary);
+  --badge-border: oklch(0.645 0.22 16 / 0.25);
+  --ring: oklch(0.645 0.22 16);
+  --chart-1: oklch(0.645 0.22 16);
+  --chart-2: oklch(0.7 0.18 340);
+  --sidebar-primary: oklch(0.645 0.22 16);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-ring: oklch(0.645 0.22 16);
+}
+
+@keyframes skeleton-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.skeleton-shimmer {
+  background-image: linear-gradient(
+    90deg,
+    var(--surface-muted) 0%,
+    var(--border) 50%,
+    var(--surface-muted) 100%
+  );
+  background-size: 200% 100%;
+  animation: skeleton-shimmer 1.4s cubic-bezier(0.2, 0, 0, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton-shimmer {
+    animation: none;
+    background-image: none;
+    background-color: var(--surface-muted);
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html {
+    @apply font-sans;
+  }
+  body {
+    @apply bg-background text-foreground;
+    font-size: 0.875rem;
+    line-height: 1.5;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+  h1, h2 {
+    font-family: var(--font-heading);
+    letter-spacing: -0.03em;
+    line-height: 1.06;
+  }
+  h3, h4, h5, h6 {
+    letter-spacing: -0.02em;
+    line-height: 1.2;
+  }
+  .font-display {
+    font-family: var(--font-heading);
+  }
+  .recharts-cartesian-axis-tick-value {
+    fill: var(--muted-foreground);
+  }
+}
+
+/* ============================================================
+ * SCOPED LIGHT-FIRST PUBLIC & AUTH SURFACE
+ * Clean daylight silver/grey/white canvas with charcoal text and
+ * selective #FFD426 yellow actions — zero dot matrices.
+ * ============================================================ */
+.zest-marketing,
+html[data-mode="dark"] .zest-marketing {
+  color-scheme: light;
+  --font-sans: var(--font-marketing-sans), "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-heading: var(--font-marketing-sans), "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-display: var(--font-marketing-sans), "Plus Jakarta Sans", system-ui, sans-serif;
+
+  --background: #F4F5F6;
+  --foreground: #17181A;
+  --surface: #FFFFFF;
+  --surface-muted: #E4E7EB;
+  --card: #FFFFFF;
+  --card-2: #E4E7EB;
+  --card-foreground: #17181A;
+  --popover: #FFFFFF;
+  --popover-foreground: #17181A;
+  --border: #DADCE0;
+  --input: #DADCE0;
+  --text-primary: #17181A;
+  --text-secondary: #62666D;
+  --text-tertiary: #62666D;
+  --primary: #17181A;
+  --primary-foreground: #FFFFFF;
+  --primary-hover: #2B2D31;
+  --primary-soft: #FFF5CC;
+  --primary-soft-2: #FFE885;
+  --cta-bg: #FFD426;
+  --cta-fg: #17181A;
+  --cta-hover: #F2C313;
+  --badge-bg: #FFF5CC;
+  --badge-fg: #17181A;
+  --badge-border: #F2C313;
+  --secondary: #E4E7EB;
+  --secondary-foreground: #17181A;
+  --muted: #E4E7EB;
+  --muted-foreground: #62666D;
+  --accent: #FFF5CC;
+  --accent-foreground: #17181A;
+  --ring: #17181A;
+
+  font-family: var(--font-marketing-sans), "Plus Jakarta Sans", system-ui, sans-serif;
+  background-color: #F4F5F6;
+  color: #17181A;
+}
+
+.zest-marketing h1,
+.zest-marketing h2,
+.zest-marketing .font-display {
+  font-family: var(--font-marketing-sans), "Plus Jakarta Sans", system-ui, sans-serif;
+  letter-spacing: -0.04em;
+  line-height: 1.04;
+}
+
+@keyframes zest-marquee-scroll {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.zest-marquee-track {
+  display: flex;
+  width: max-content;
+  animation: zest-marquee-scroll 34s linear infinite;
+}
+
+.zest-marquee:hover .zest-marquee-track,
+.zest-marquee:focus-within .zest-marquee-track {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .zest-marquee-track {
+    animation: none;
+  }
+}

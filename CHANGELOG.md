@@ -1,0 +1,20 @@
+# Changelog — Zest
+
+All notable releases for **Zest — Zero-Markup WhatsApp CRM & Oct-2026 Cost Guard**.
+
+## Unreleased — Pre-Launch Hardening & Storefront Polish
+- **Multi-WABA query safety:** Migrated all single-row `whatsapp_config` queries to `queryAccountWhatsAppConfig` (`is_primary DESC, created_at ASC LIMIT 1` with explicit `phone_number_id` scoping and `42703` fallback), eliminating `PGRST116` risk across multi-number workspaces.
+- **Vercel Cron compatibility:** Exported `GET` alongside `POST` (constant-time `CRON_SECRET` Bearer auth) on `/api/workers/process-webhooks`, `/api/workers/check-sla`, and `/api/workers/send-roi-receipts`; added `vercel.json`.
+- **Expanded schema check:** Extended `scripts/check-schema.mjs` with `--include-commercial` strict verification across all `14` commercial tables and `4` column groups (`071`–`077`).
+- **Storefront & repo hygiene:** Rewrote `README.md`, `.github/SECURITY.md`, and `CHANGELOG.md`; added `THIRD_PARTY_NOTICES.md`; removed upstream sponsor/Hostinger banners and unused assets; dual-aliased `ZEST_* ?? WACRM_*` in `mcp-server`; removed legacy `wacrm.tech` invitation URL fallback.
+- **Live DB migrations pushed:** Applied `071`–`077` to production Supabase (`37/37` base tables + `14/14` commercial tables + `6/6` Oct-2026 `meta_rate_cards`).
+
+## Modules 0–7 — Commercial Launch & Anti-Failure Architecture
+- **Module 0 (Repo Truth & Legal Hygiene):** Restored upstream MIT attribution alongside Zest notice in `LICENSE`; added India DPDP Rules 2025 `/privacy` and `/terms` templates; expanded `next.config.ts` CSP (`Report-Only`) for Meta Embedded Signup and Razorpay Checkout; added `src/lib/channels/types.ts` channel adapter boundary.
+- **Module 1 (Plans, Entitlements & Razorpay Billing):** Implemented `Starter ₹499`, `Growth ₹999`, `Business ₹1,999`, `Agency ₹3,999` (+ optional `₹2,499` Guided Setup add-on; zero ₹299 tier); added `071_commercial_billing_and_setup.sql`, server-side `assertEntitlement` (`ENFORCE_PLAN_LIMITS`), Razorpay checkout/cancel/HMAC webhook endpoints, support gating UI, and 1-click full data export (`/api/account/export`).
+- **Module 2 (Async Webhook Queue):** Added `072_webhook_events_queue.sql` (`SKIP LOCKED` claim RPC, 30-day purge RPC), deterministic SHA-256 deduplication, `ASYNC_WEBHOOK_QUEUE` fast-intake path, `/api/workers/process-webhooks` with exponential backoff and dead-letter transitions, and Owner/Admin dead-letter retry UI.
+- **Module 3 (Oct-2026 Cost Guard):** Added `073_oct2026_cost_guard.sql` (`meta_rate_cards`, `whatsapp_service_ledger`, `service_billable_dedup`, CTWA 72h window columns, `increment_service_count` RPC), `/api/whatsapp/cost-status`, 4-state live billing meter, Reply Condenser, pre-submit `UTILITY` Template Category Guard, broadcast cost estimator, and Meta delivery error translator.
+- **Module 4 (Playbooks, Sandbox & SLA):** Added `074_playbooks_sandbox_sla.sql`, ICP onboarding + Instant Sandbox seed/wipe, 1-click Real Estate / Coaching / Interior B2B playbook installers, `/api/workers/check-sla`, simplified sidebar with collapsible Power/Developer section, and team-invite habit loop banner.
+- **Module 5 (Calculator, Compare Pages & Referrals):** Added `075_agency_referrals.sql`, verified competitor benchmarks (`2026-12-18`), public `/calculator` TCO quote builder, `/compare/[slug]` SSG pages, `?ref=` attribution cookie, automated 20% recurring commission crediting, and `/settings/referrals`.
+- **Module 6 (Multi-WABA, MCP & Zest Switch):** Added `076_zest_switch_and_multi_waba.sql` (DPDP consent columns, `migration_jobs`, relaxed `UNIQUE(account_id)` + `is_primary`), Agency WABA switcher, MCP setup guide gated on Business/Agency, and 4-step Zest Switch migration wizard (`/settings/switch`).
+- **Module 7 (Monthly ROI Receipts & Quality Monitor):** Added `077_roi_receipts_and_quality.sql`, `/api/workers/send-roi-receipts` (Resend, idempotent per account/month), live dashboard ROI card, and phone `quality_rating` / `messaging_limit_tier` degradation alerts.

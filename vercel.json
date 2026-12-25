@@ -1,0 +1,12 @@
+{
+  "crons": [
+    {
+      "path": "/api/workers/check-sla",
+      "schedule": "0 3 * * *"
+    },
+    {
+      "path": "/api/workers/send-roi-receipts",
+      "schedule": "0 3 1 * *"
+    }
+  ]
+}
