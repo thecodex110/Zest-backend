@@ -192,6 +192,13 @@ describe("matchReplyId", () => {
 describe("matchesKeywordTrigger", () => {
   it("returns false for empty text", () => {
     expect(matchesKeywordTrigger("", { keywords: ["hi"] })).toBe(false);
+    expect(matchesKeywordTrigger("hi there", { keywords: ["", " "] })).toBe(false);
+  });
+
+  it("ignores spaces around the message in exact mode", () => {
+    const cfg = { keywords: ["Menu "], match_type: "exact" as const };
+    expect(matchesKeywordTrigger(" menu", cfg)).toBe(true);
+    expect(matchesKeywordTrigger("menu please", cfg)).toBe(false);
   });
 
   it("returns false when keywords array is empty", () => {
