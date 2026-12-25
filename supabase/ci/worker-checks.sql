@@ -111,6 +111,20 @@ BEGIN
     RAISE EXCEPTION 'round robin gave a chat to a viewer or took one from its owner';
   END IF;
 
+  -- create_broadcast_with_recipients: the first pass holds the lock, and
+  -- a resume knows which number it went out from.
+  PERFORM create_broadcast_with_recipients(
+    v_acc, v_owner, 'b', 'promo', 'en_US', 1,
+    ARRAY['c0000000-0000-4000-8000-000000000001']::uuid[], '[["Ann"]]'::jsonb, 'pn-2'
+  );
+  IF NOT EXISTS (
+    SELECT 1 FROM broadcasts b JOIN broadcast_recipients r ON r.broadcast_id = b.id
+    WHERE b.account_id = v_acc AND b.phone_number_id = 'pn-2'
+      AND broadcast_delivery_in_flight(b.id) AND r.template_params = '["Ann"]'::jsonb
+  ) THEN
+    RAISE EXCEPTION 'a new broadcast is not locked for its first pass or lost its number';
+  END IF;
+
   RAISE NOTICE 'worker checks passed';
 END;
 $$;

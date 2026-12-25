@@ -1,16 +1,18 @@
 import { NextResponse } from 'next/server'
 import { requireRole, toErrorResponse } from '@/lib/auth/account'
-import { sendTemplateMessage } from '@/lib/whatsapp/meta-api'
 import { decrypt } from '@/lib/whatsapp/encryption'
 import type { SendTimeParams } from '@/lib/whatsapp/template-send-builder'
 import { resolveTemplateRow } from '@/lib/whatsapp/template-body'
 import { queryAccountWhatsAppConfig } from '@/lib/whatsapp/config-selector'
+import { sanitizePhoneForMeta, isValidE164 } from '@/lib/whatsapp/phone-utils'
 import {
-  sanitizePhoneForMeta,
-  isValidE164,
-  phoneVariants,
-  isRecipientNotAllowedError,
-} from '@/lib/whatsapp/phone-utils'
+  PARALLEL_SENDS,
+  saveRecipientResult,
+  sendTemplateToPhone,
+  type RecipientResult,
+} from '@/lib/whatsapp/broadcast-send'
+import { runParallel } from '@/lib/parallel'
+import { isUuid } from '@/lib/api/v1/pagination'
 import {
   checkRateLimit,
   rateLimitResponse,
@@ -27,11 +29,20 @@ import { getT } from '@/lib/i18n/translate'
 
 const t = getT('Api')
 
+// Sends and records up to MAX_RECIPIENTS messages.
+export const maxDuration = 60
+
+/** The wizard sends 10 at a time. */
+const MAX_RECIPIENTS = 100
+
 interface BroadcastResult {
   phone: string
+  recipient_id?: string
   status: 'sent' | 'failed'
   whatsapp_message_id?: string
   error?: string
+  /** The result is already on the recipient's row; nothing left to write. */
+  saved?: boolean
 }
 
 /**
@@ -39,9 +50,14 @@ interface BroadcastResult {
  *
  *   NEW (preferred — supports per-recipient variable substitution):
  *     {
- *       recipients: Array<{ phone: string; params: string[] }>,
+ *       recipients: Array<{ phone, params, recipient_id? }>,
  *       template_name, template_language
  *     }
+ *
+ *   With `recipient_id` (a `broadcast_recipients` row) the result is
+ *   recorded here, right after each send. A browser that goes away
+ *   mid-request then leaves no sent message behind that looks unsent,
+ *   and a row that was already sent is not sent again.
  *
  *   LEGACY (all phones receive the same params — kept so existing
  *   callers don't break):
@@ -58,6 +74,7 @@ interface BroadcastResult {
  */
 interface NewRecipient {
   phone: string
+  recipient_id?: string
   /** Body variable values, one per {{N}}. Legacy field. */
   params?: string[]
   /**
@@ -75,9 +92,10 @@ export async function POST(request: Request) {
     // explicit that running broadcasts is a write operation and that
     // viewers are read-only.
     //
-    // This endpoint writes NOTHING to the database: it reads the config
-    // and template, then calls Meta directly. So unlike the rest of the
-    // app there was no RLS policy backstopping a missing role check —
+    // Without recipient ids this endpoint writes NOTHING to the database:
+    // it reads the config and template, then calls Meta directly. So unlike
+    // the rest of the app there was no RLS policy backstopping a missing
+    // role check —
     // resolving `account_id` straight off the profile (which only needs
     // 'viewer') was the ONLY gate, and it let a viewer blast a template
     // to arbitrary phone numbers from the account's WhatsApp number.
@@ -130,6 +148,27 @@ export async function POST(request: Request) {
           error:
             t('broadcast.recipientsRequired'),
         },
+        { status: 400 }
+      )
+    }
+
+    // Checked before the first send: a bad entry found halfway would throw
+    // away the results of everybody already messaged.
+    if (recipients.length > MAX_RECIPIENTS) {
+      return NextResponse.json(
+        { error: t('broadcast.tooManyRecipients', { max: MAX_RECIPIENTS }) },
+        { status: 400 }
+      )
+    }
+    const recipientIds = recipients
+      .map((r) => r?.recipient_id)
+      .filter((id) => id !== undefined)
+    if (
+      recipients.some((r) => typeof r?.phone !== 'string') ||
+      recipientIds.some((id) => typeof id !== 'string' || !isUuid(id))
+    ) {
+      return NextResponse.json(
+        { error: t('broadcast.invalidRecipients') },
         { status: 400 }
       )
     }
@@ -191,35 +230,40 @@ export async function POST(request: Request) {
     }
     const templateRow = resolvedTemplate.row
 
-    const results: BroadcastResult[] = []
-    let sentCount = 0
-    let failedCount = 0
+    const rows = new Map<string, { status: string; whatsapp_message_id: string | null }>()
+    if (recipientIds.length > 0) {
+      const { data, error } = await supabase
+        .from('broadcast_recipients')
+        .select('id, status, whatsapp_message_id, broadcasts!inner(account_id)')
+        .in('id', recipientIds)
+        .eq('broadcasts.account_id', accountId)
+      if (error) throw new Error(`recipient lookup failed: ${error.message}`)
+      for (const row of data ?? []) rows.set(row.id, row)
+      if (recipientIds.some((id) => !rows.has(id as string))) {
+        return NextResponse.json(
+          { error: t('broadcast.invalidRecipients') },
+          { status: 400 }
+        )
+      }
+    }
 
-    for (const recipient of recipients) {
-      const sanitized = sanitizePhoneForMeta(recipient.phone)
-
-      if (!isValidE164(sanitized)) {
-        results.push({
-          phone: recipient.phone,
-          status: 'failed',
-          error: t('broadcast.invalidPhoneFormat'),
-        })
-        failedCount++
-        continue
+    const deliver = async (recipient: NewRecipient): Promise<BroadcastResult> => {
+      const base = { phone: recipient.phone, recipient_id: recipient.recipient_id }
+      const row = recipient.recipient_id ? rows.get(recipient.recipient_id) : undefined
+      if (row && row.status !== 'pending' && row.status !== 'failed') {
+        return {
+          ...base,
+          status: 'sent',
+          whatsapp_message_id: row.whatsapp_message_id ?? undefined,
+          saved: true,
+        }
       }
 
-      // Retry with phone variants on "not in allowed list" so numbers
-      // that differ only in a trunk-prefix 0 still reach recipients.
-      const variants = phoneVariants(sanitized)
-      let sentMessageId: string | null = null
-      let lastError: string | null = null
-
-      for (const variant of variants) {
-        try {
-          const result = await sendTemplateMessage({
+      const phone = sanitizePhoneForMeta(recipient.phone)
+      const result: RecipientResult = isValidE164(phone)
+        ? await sendTemplateToPhone(phone, {
             phoneNumberId: config.phone_number_id,
             accessToken,
-            to: variant,
             accountId,
             templateName: template_name,
             language: resolvedTemplate.language,
@@ -227,41 +271,32 @@ export async function POST(request: Request) {
             messageParams: recipient.messageParams,
             params: recipient.params ?? [],
           })
-          sentMessageId = result.messageId
-          lastError = null
-          break
-        } catch (error) {
-          const errorMessage =
-            error instanceof Error ? error.message : t('common.unknownError')
-          if (!isRecipientNotAllowedError(errorMessage)) {
-            lastError = errorMessage
-            break
-          }
-          lastError = errorMessage
-          // retry with next variant
-        }
+        : { status: 'failed', error: t('broadcast.invalidPhoneFormat') }
+      if (result.status === 'failed') {
+        console.error(`Failed to send broadcast to ${recipient.phone}:`, result.error)
       }
 
-      if (sentMessageId) {
-        results.push({
-          phone: recipient.phone,
-          status: 'sent',
-          whatsapp_message_id: sentMessageId,
-        })
-        sentCount++
-      } else {
-        console.error(
-          `Failed to send broadcast to ${recipient.phone}:`,
-          lastError
-        )
-        results.push({
-          phone: recipient.phone,
-          status: 'failed',
-          error: lastError || t('common.unknownError'),
-        })
-        failedCount++
+      let saved = false
+      if (recipient.recipient_id) {
+        try {
+          await saveRecipientResult(supabase, recipient.recipient_id, result)
+          saved = true
+        } catch (err) {
+          // The browser gets the result and tries to write it itself.
+          console.error('[broadcast]', err instanceof Error ? err.message : err)
+        }
       }
+      return result.status === 'sent'
+        ? { ...base, status: 'sent', whatsapp_message_id: result.messageId, saved }
+        : { ...base, status: 'failed', error: result.error, saved }
     }
+
+    const results = new Array<BroadcastResult>(recipients.length)
+    await runParallel(recipients, PARALLEL_SENDS, async (recipient, index) => {
+      results[index] = await deliver(recipient)
+    })
+    const sentCount = results.filter((r) => r.status === 'sent').length
+    const failedCount = results.length - sentCount
 
     return NextResponse.json({
       success: true,

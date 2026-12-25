@@ -450,6 +450,9 @@ export interface Broadcast {
    */
   delivery_locked_at?: string | null;
   delivery_lease_until?: string | null;
+  /** Sending number; NULL is the account's primary one (migration 083). */
+  phone_number_id?: string | null;
+  header_media_url?: string | null;
   created_at: string;
 }
 

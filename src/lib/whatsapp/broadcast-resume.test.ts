@@ -295,6 +295,32 @@ describe('planBroadcastResume', () => {
     expect(allWrites.statusFilter).toEqual(['pending', 'failed']);
   });
 
+  it('keeps the number and header picture of the first pass', async () => {
+    const eqs: [string, unknown][] = [];
+    const base = planDb({
+      broadcast: {
+        ...BROADCAST,
+        phone_number_id: 'pn-2',
+        header_media_url: 'https://cdn.test/a.png',
+      },
+      config: CONFIG,
+      recipients: [recipient('r1', '+15551234567')],
+    });
+    const db = {
+      from: (table: string) => {
+        const b = base.from(table) as unknown as Record<string, unknown>;
+        b.eq = (col: string, val: unknown) => {
+          eqs.push([col, val]);
+          return b;
+        };
+        return b;
+      },
+    } as unknown as SupabaseClient;
+    const { plan } = await planBroadcastResume(db, 'acct-1', 'bc-1', 'pending');
+    expect(eqs).toContainEqual(['phone_number_id', 'pn-2']);
+    expect(plan.headerMediaUrl).toBe('https://cdn.test/a.png');
+  });
+
   it('treats a missing or malformed params column as no params', async () => {
     const { plan } = await planBroadcastResume(
       planDb({
