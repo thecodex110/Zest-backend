@@ -66,6 +66,23 @@ BEGIN
     RAISE EXCEPTION 'alerts were raised for an account that turned them off: %', v_run;
   END IF;
 
+  -- monthly_roi_inputs: only deals won inside the month, rupees only.
+  UPDATE deals SET status = 'won', value = 100, currency = 'INR';
+  UPDATE deals SET closed_at = '2026-11-01T00:00:00Z' WHERE title = 'assigned';
+  UPDATE deals SET closed_at = '2026-12-01T00:00:00Z' WHERE title = 'fresh';
+  INSERT INTO deals (user_id, account_id, pipeline_id, stage_id, title, status, value, currency)
+  VALUES (v_owner, v_acc, 'f0000000-0000-4000-8000-000000000001', 'f1000000-0000-4000-8000-000000000001', 'dollars', 'won', 70, 'USD');
+  UPDATE deals SET closed_at = '2026-11-30T23:59:59Z' WHERE title = 'dollars';
+  SELECT * INTO v_run FROM monthly_roi_inputs('2026-11') WHERE account_id = v_acc;
+  IF (v_run.deals_won_count, v_run.deals_won_value_inr) IS DISTINCT FROM (2::bigint, 100::numeric)
+     OR v_run.recipients IS DISTINCT FROM ARRAY['owner@ci.test'] THEN
+    RAISE EXCEPTION 'wrong ROI inputs: %', v_run;
+  END IF;
+  INSERT INTO monthly_roi_receipts (account_id, billing_month, sent_at) VALUES (v_acc, '2026-11', now());
+  IF EXISTS (SELECT 1 FROM monthly_roi_inputs('2026-11') WHERE account_id = v_acc) THEN
+    RAISE EXCEPTION 'an account whose receipt was sent is listed again';
+  END IF;
+
   RAISE NOTICE 'worker checks passed';
 END;
 $$;

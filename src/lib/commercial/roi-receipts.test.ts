@@ -33,6 +33,23 @@ describe("monthly ROI receipts & quality drop detector", () => {
     expect(html).toContain("Illustrative");
   });
 
+  it("escapes a workspace name, which any admin can set", () => {
+    const html = renderRoiReceiptHtml({
+      accountName: '<img src=x onerror="alert(1)"> & Co',
+      metrics: computeMonthlyRoiMetrics({
+        billingMonth: "2026-11",
+        dealsWonCount: 0,
+        dealsWonValueInr: 0,
+        deliveredServiceCount: 0,
+        ctwaFreeCount: 0,
+      }),
+      dashboardUrl: "https://zest.app/dashboard",
+      billingUrl: "https://zest.app/settings",
+    });
+    expect(html).not.toContain("<img");
+    expect(html).toContain("&lt;img src=x onerror=&quot;alert(1)&quot;&gt; &amp; Co");
+  });
+
   it("detects GREEN -> YELLOW/RED quality drops only", () => {
     expect(isQualityDegradedDrop("GREEN", "YELLOW")).toBe(true);
     expect(isQualityDegradedDrop("GREEN", "RED")).toBe(true);

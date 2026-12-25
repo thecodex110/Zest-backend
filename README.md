@@ -68,7 +68,7 @@ node --env-file-if-exists=.env.local scripts/check-schema.mjs --include-commerci
 
 Zest runs on any Node.js `24.x` host and is configured for **Vercel Pro** + **Supabase Pro** (recommended for sub-daily crons, daily DB backups, and zero idle auto-pause). See [docs/vercel-deployment.md](./docs/vercel-deployment.md).
 
-- **Scheduled Workers (`vercel.json`):** `/api/workers/check-sla` (every 15 min) and `/api/workers/send-roi-receipts` (monthly on the 1st at 03:00 UTC), exporting both `GET` and `POST` authenticated via `Authorization: Bearer <CRON_SECRET>`.
+- **Scheduled Workers (`vercel.json`):** `/api/workers/check-sla` (daily at 03:00 UTC; use `*/15 * * * *` on Vercel Pro) and `/api/workers/send-roi-receipts` (monthly, 1st to 3rd at 03:00 UTC), exporting both `GET` and `POST` authenticated via `Authorization: Bearer <CRON_SECRET>`.
 - **Runtime Flags:**
   - `ENFORCE_PLAN_LIMITS`: set `true` to enforce subscription entitlements (`false` to bypass immediately).
   - `ASYNC_WEBHOOK_QUEUE`: keep `false` (uses instant `after()` delivery) unless a persistent sub-minute worker invokes `/api/workers/process-webhooks`.

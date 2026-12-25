@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { Resend } from "resend";
 import { supabaseAdmin } from "@/lib/commercial/admin-client";
@@ -5,8 +6,32 @@ import { verifyCronBearerToken } from "@/lib/commercial/razorpay";
 import {
   computeMonthlyRoiMetrics,
   renderRoiReceiptHtml,
+  type MonthlyRoiMetrics,
 } from "@/lib/commercial/roi-receipts";
 import { resolveSiteUrl } from "@/lib/site-url";
+import { chunk, fetchAllPages } from "@/lib/supabase/paged-query";
+
+export const maxDuration = 300;
+
+/** The most emails Resend takes in one batch call. */
+const BATCH_SIZE = 100;
+
+interface RoiInput {
+  account_id: string;
+  account_name: string;
+  deals_won_count: number;
+  deals_won_value_inr: number;
+  delivered_service_count: number;
+  ctwa_free_count: number;
+  recipients: string[];
+}
+
+interface Receipt {
+  accountId: string;
+  accountName: string;
+  recipients: string[];
+  metrics: MonthlyRoiMetrics;
+}
 
 function previousBillingMonth(now: Date = new Date()): string {
   const dt = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1));
@@ -18,8 +43,10 @@ function previousBillingMonth(now: Date = new Date()): string {
  *
  * Exports GET alongside POST so native Vercel Crons (which send GET) work
  * out of the box using the exact same constant-time Bearer CRON_SECRET auth.
- * Monthly CRON_SECRET-authenticated worker.
- * Strictly idempotent per `(account_id, billing_month)` via UNIQUE constraint.
+ *
+ * Emails each workspace its receipt for the previous month. Safe to
+ * repeat: `sent_at` is claimed before sending and released when sending
+ * fails, so a rerun sends only the receipts that did not go out.
  */
 export async function GET(request: Request) {
   return handleSendRoiReceipts(request);
@@ -41,58 +68,64 @@ async function handleSendRoiReceipts(request: Request) {
   const admin = supabaseAdmin();
   const billingMonth = previousBillingMonth();
   const resendKey = process.env.RESEND_API_KEY?.trim();
-  const resendFrom = process.env.RESEND_FROM_EMAIL?.trim() || "Zest <noreply@zest.app>";
   const resend = resendKey ? new Resend(resendKey) : null;
-  const siteUrl = resolveSiteUrl();
 
-  const { data: accounts, error: accErr } = await admin
-    .from("accounts")
-    .select("id, name, owner_user_id");
-
-  if (accErr) {
-    return NextResponse.json({ error: accErr.message }, { status: 500 });
+  let inputs: RoiInput[];
+  try {
+    inputs = await fetchAllPages<RoiInput>((from, to) =>
+      admin.rpc("monthly_roi_inputs", { p_month: billingMonth }).range(from, to),
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error("[workers/send-roi-receipts] loading inputs failed:", message);
+    return NextResponse.json({ error: message }, { status: 500 });
   }
 
   let sent = 0;
-  let skippedDuplicate = 0;
+  let failed = 0;
+  for (const batch of chunk(inputs, BATCH_SIZE)) {
+    const receipts = batch.map((input): Receipt => ({
+      accountId: input.account_id,
+      accountName: input.account_name,
+      recipients: input.recipients,
+      metrics: computeMonthlyRoiMetrics({
+        billingMonth,
+        dealsWonCount: input.deals_won_count,
+        dealsWonValueInr: Number(input.deals_won_value_inr),
+        deliveredServiceCount: input.delivered_service_count,
+        ctwaFreeCount: input.ctwa_free_count,
+      }),
+    }));
+    try {
+      await saveReceipts(admin, receipts);
+      if (resend) {
+        const result = await emailReceipts(admin, resend, billingMonth, receipts);
+        sent += result.sent;
+        failed += result.failed;
+      }
+    } catch (err) {
+      // One bad batch must not stop the workspaces after it.
+      failed += receipts.length;
+      console.error(
+        "[workers/send-roi-receipts] batch failed:",
+        err instanceof Error ? err.message : err,
+      );
+    }
+  }
 
-  for (const acc of accounts ?? []) {
-    const [{ data: deals }, { data: ledgers }] = await Promise.all([
-      admin
-        .from("deals")
-        .select("value")
-        .eq("account_id", acc.id)
-        .eq("status", "won"),
-      admin
-        .from("whatsapp_service_ledger")
-        .select("delivered_service_count, ctwa_free_count")
-        .eq("account_id", acc.id)
-        .eq("billing_month", billingMonth),
-    ]);
+  return NextResponse.json(
+    { billingMonth, pending: inputs.length, sent, failed },
+    { status: failed > 0 ? 500 : 200 },
+  );
+}
 
-    const wonRows = (deals ?? []) as Array<{ value?: number }>;
-    const dealsWonValueInr = wonRows.reduce((s, d) => s + Number(d.value ?? 0), 0);
-    const ledgerRows = (ledgers ?? []) as Array<{
-      delivered_service_count?: number;
-      ctwa_free_count?: number;
-    }>;
-    const deliveredSvc = ledgerRows.reduce(
-      (s, r) => s + Number(r.delivered_service_count ?? 0),
-      0,
-    );
-    const ctwaFree = ledgerRows.reduce((s, r) => s + Number(r.ctwa_free_count ?? 0), 0);
+type Admin = ReturnType<typeof supabaseAdmin>;
 
-    const metrics = computeMonthlyRoiMetrics({
-      billingMonth,
-      dealsWonCount: wonRows.length,
-      dealsWonValueInr,
-      deliveredServiceCount: deliveredSvc,
-      ctwaFreeCount: ctwaFree,
-    });
-
-    const { error: insErr } = await admin.from("monthly_roi_receipts").insert({
-      account_id: acc.id,
-      billing_month: billingMonth,
+async function saveReceipts(admin: Admin, receipts: Receipt[]): Promise<void> {
+  const { error } = await admin.from("monthly_roi_receipts").upsert(
+    receipts.map(({ accountId, metrics }) => ({
+      account_id: accountId,
+      billing_month: metrics.billingMonth,
       deals_won_count: metrics.dealsWonCount,
       deals_won_value_paise: metrics.dealsWonValuePaise,
       total_outbound_msgs: metrics.totalOutboundMsgs,
@@ -100,42 +133,97 @@ async function handleSendRoiReceipts(request: Request) {
       ctwa_free_used: metrics.ctwaFreeUsed,
       estimated_meta_direct_paise: metrics.estimatedMetaDirectPaise,
       estimated_bsp_savings_paise: metrics.estimatedBspSavingsPaise,
-      sent_at: resend ? new Date().toISOString() : null,
-    });
+    })),
+    { onConflict: "account_id,billing_month", ignoreDuplicates: true },
+  );
+  if (error) throw new Error(`saving receipts: ${error.message}`);
+}
 
-    if (insErr) {
-      if ((insErr as { code?: string }).code === "23505") {
-        skippedDuplicate++;
-      }
-      continue;
+async function emailReceipts(
+  admin: Admin,
+  resend: Resend,
+  billingMonth: string,
+  receipts: Receipt[],
+): Promise<{ sent: number; failed: number }> {
+  const reachable = receipts.filter((r) => r.recipients.length > 0);
+  if (reachable.length === 0) return { sent: 0, failed: 0 };
+
+  // Claim first, so two overlapping runs cannot both email a workspace.
+  const { data: claimed, error: claimErr } = await admin
+    .from("monthly_roi_receipts")
+    .update({ sent_at: new Date().toISOString() })
+    .eq("billing_month", billingMonth)
+    .in("account_id", reachable.map((r) => r.accountId))
+    .is("sent_at", null)
+    .select("account_id");
+  if (claimErr) throw new Error(`claiming receipts: ${claimErr.message}`);
+
+  const mine = new Set((claimed ?? []).map((row) => row.account_id as string));
+  const toSend = reachable.filter((r) => mine.has(r.accountId));
+  if (toSend.length === 0) return { sent: 0, failed: 0 };
+
+  const unsent = await sendBatch(resend, billingMonth, toSend);
+  if (unsent.length > 0) {
+    const { error } = await admin
+      .from("monthly_roi_receipts")
+      .update({ sent_at: null })
+      .eq("billing_month", billingMonth)
+      .in("account_id", unsent);
+    if (error) {
+      console.error(
+        `[workers/send-roi-receipts] ${unsent.length} unsent receipts stay marked as sent:`,
+        error.message,
+      );
     }
-
-    if (resend) {
-      const { data: admins } = await admin
-        .from("profiles")
-        .select("email")
-        .eq("account_id", acc.id)
-        .in("account_role", ["owner", "admin"]);
-      const recipients = (admins ?? [])
-        .map((a: { email?: string | null }) => a.email)
-        .filter((e): e is string => Boolean(e));
-
-      if (recipients.length > 0) {
-        await resend.emails.send({
-          from: resendFrom,
-          to: recipients,
-          subject: `Your ${billingMonth} Zest ROI & Savings Receipt`,
-          html: renderRoiReceiptHtml({
-            accountName: acc.name,
-            metrics,
-            dashboardUrl: `${siteUrl}/dashboard`,
-            billingUrl: `${siteUrl}/settings?tab=billing`,
-          }),
-        });
-      }
-    }
-    sent++;
   }
+  return { sent: toSend.length - unsent.length, failed: unsent.length };
+}
 
-  return NextResponse.json({ billingMonth, sent, skippedDuplicate });
+/** Returns the account ids whose email was not accepted. */
+async function sendBatch(
+  resend: Resend,
+  billingMonth: string,
+  receipts: Receipt[],
+): Promise<string[]> {
+  const from = process.env.RESEND_FROM_EMAIL?.trim() || "Zest <noreply@zest.app>";
+  const siteUrl = resolveSiteUrl();
+  const accountIds = receipts.map((r) => r.accountId);
+  const idempotencyKey = `roi-${billingMonth}-${crypto
+    .createHash("sha256")
+    .update(accountIds.join())
+    .digest("hex")
+    .slice(0, 32)}`;
+
+  try {
+    const { data, error } = await resend.batch.send(
+      receipts.map(({ accountName, recipients, metrics }) => ({
+        from,
+        to: recipients,
+        subject: `Your ${billingMonth} Zest ROI & Savings Receipt`,
+        html: renderRoiReceiptHtml({
+          accountName,
+          metrics,
+          dashboardUrl: `${siteUrl}/dashboard`,
+          billingUrl: `${siteUrl}/settings?tab=billing`,
+        }),
+      })),
+      // One malformed address must not hold back the other 99.
+      { idempotencyKey, batchValidation: "permissive" },
+    );
+    if (error) throw new Error(error.message);
+    const rejected = data.errors ?? [];
+    for (const { index, message } of rejected) {
+      console.error(
+        `[workers/send-roi-receipts] email for ${accountIds[index]} rejected:`,
+        message,
+      );
+    }
+    return rejected.map(({ index }) => accountIds[index]);
+  } catch (err) {
+    console.error(
+      "[workers/send-roi-receipts] Resend batch failed:",
+      err instanceof Error ? err.message : err,
+    );
+    return accountIds;
+  }
 }
