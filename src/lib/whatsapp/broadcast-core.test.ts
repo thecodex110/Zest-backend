@@ -1,9 +1,11 @@
-import { describe, it, expect, vi } from 'vitest';
+import { beforeEach, describe, it, expect, vi } from 'vitest';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   createBroadcast,
+  deliverBroadcast,
   finalizeBroadcastStatus,
   BroadcastError,
+  type BroadcastPlan,
 } from './broadcast-core';
 
 // Contact resolution and token decryption are exercised elsewhere — stub
@@ -11,9 +13,14 @@ import {
 vi.mock('@/lib/whatsapp/encryption', () => ({
   decrypt: () => 'plain-access-token',
 }));
-vi.mock('@/lib/api/v1/contacts', () => ({
-  findOrCreateContact: vi.fn(async () => ({ id: 'c1' })),
+vi.mock('@/lib/contacts/bulk', () => ({
+  findOrCreateContactIds: vi.fn(
+    async (_db: unknown, _acc: string, _user: string, phones: string[]) =>
+      new Map(phones.map((phone) => [phone, 'c1'])),
+  ),
 }));
+const send = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/whatsapp/meta-api', () => ({ sendTemplateMessage: send }));
 
 // These assertions all fire in the pure validation prologue, before
 // any Supabase call — a bare stub is enough.
@@ -178,6 +185,7 @@ describe('createBroadcast atomicity (#370)', () => {
     expect(calls.rpc).toHaveLength(1);
     expect(calls.rpc[0].name).toBe('create_broadcast_with_recipients');
     expect(calls.usedDirectInsert).toBe(0);
+    expect(calls.rpc[0].args).toMatchObject({ p_phone_number_id: 'pn-1' });
     expect(plan.broadcastId).toBe('b-1');
     expect(plan.planned).toEqual([
       { recipientRowId: 'r-1', phone: '14155550123', params: [] },
@@ -260,7 +268,130 @@ function statusDb(
   } as unknown as SupabaseClient;
 }
 
+describe('deliverBroadcast', () => {
+  const plan = (size: number): BroadcastPlan => ({
+    broadcastId: 'b-1',
+    accountId: 'acc',
+    templateName: 'promo',
+    templateLanguage: 'en_US',
+    phoneNumberId: 'pn-1',
+    accessToken: 'tok',
+    templateRow: null,
+    planned: Array.from({ length: size }, (_, i) => ({
+      recipientRowId: `r-${i}`,
+      phone: `1415555${String(i).padStart(4, '0')}`,
+      params: [`p-${i}`],
+    })),
+    rejected: 0,
+  });
+
+  /** `broadcast_recipients` kept in memory; `failSaves` breaks its writes. */
+  function deliveryDb(size: number, failSaves = false) {
+    const rows = new Map(
+      Array.from({ length: size }, (_, i) => [
+        `r-${i}`,
+        { status: 'pending' } as Record<string, unknown>,
+      ]),
+    );
+    const broadcast: Record<string, unknown> = { status: 'sending' };
+    const from = (table: string) => {
+      let patch: Record<string, unknown> | null = null;
+      const filters: Record<string, unknown> = {};
+      const b: Record<string, unknown> = {
+        select: () => b,
+        update: (row: Record<string, unknown>) => {
+          patch = row;
+          return b;
+        },
+        eq: (col: string, val: unknown) => {
+          filters[col] = val;
+          return b;
+        },
+        in: () => b,
+        then: (resolve: (r: unknown) => unknown) => {
+          if (patch && table === 'broadcasts') Object.assign(broadcast, patch);
+          if (patch && table === 'broadcast_recipients') {
+            if (failSaves) return resolve({ error: { message: 'db down' } });
+            Object.assign(rows.get(filters.id as string)!, patch);
+          }
+          const count = [...rows.values()].filter(
+            (r) => !filters.status || r.status === filters.status,
+          ).length;
+          return resolve({ count, error: null });
+        },
+      };
+      return b;
+    };
+    return { db: { from } as unknown as SupabaseClient, rows, broadcast };
+  }
+
+  beforeEach(() => {
+    send.mockReset();
+    send.mockImplementation(async ({ to }: { to: string }) => ({ messageId: `wamid.${to}` }));
+  });
+
+  it('sends to everybody once, several at a time, and records each result', async () => {
+    let running = 0;
+    let most = 0;
+    send.mockImplementation(async ({ to }: { to: string }) => {
+      most = Math.max(most, ++running);
+      await new Promise((r) => setTimeout(r, 1));
+      running--;
+      if (to === '14155550003') throw new Error('blocked');
+      return { messageId: `wamid.${to}` };
+    });
+    const { db, rows, broadcast } = deliveryDb(25);
+    await deliverBroadcast(db, plan(25));
+
+    expect(send).toHaveBeenCalledTimes(25);
+    expect(most).toBeGreaterThan(1);
+    expect(rows.get('r-0')).toMatchObject({ status: 'sent', whatsapp_message_id: 'wamid.14155550000' });
+    expect(rows.get('r-3')).toMatchObject({ status: 'failed', error_message: 'blocked' });
+    expect(broadcast.status).toBe('sent');
+  });
+
+  it('stops sending when results cannot be saved', async () => {
+    vi.useFakeTimers();
+    const { db, broadcast } = deliveryDb(200, true);
+    const run = expect(deliverBroadcast(db, plan(200))).rejects.toThrow('db down');
+    await vi.runAllTimersAsync();
+    await run;
+    vi.useRealTimers();
+    expect(send.mock.calls.length).toBeLessThanOrEqual(10);
+    expect(broadcast.status).toBe('sending');
+  });
+
+  it('leaves the rest pending once its time is up', async () => {
+    const { db, rows, broadcast } = deliveryDb(3);
+    await deliverBroadcast(db, plan(3), Date.now() - 1);
+    expect(send).not.toHaveBeenCalled();
+    expect([...rows.values()].every((r) => r.status === 'pending')).toBe(true);
+    expect(broadcast.status).toBe('sending');
+  });
+
+  it('sends the header picture chosen for the campaign', async () => {
+    const { db } = deliveryDb(1);
+    await deliverBroadcast(db, { ...plan(1), headerMediaUrl: 'https://cdn.test/a.png' });
+    expect(send.mock.calls[0][0].messageParams).toEqual({ headerMediaUrl: 'https://cdn.test/a.png' });
+  });
+});
+
 describe('finalizeBroadcastStatus', () => {
+  it('changes nothing when the recipients cannot be counted', async () => {
+    const update = vi.fn();
+    const b: Record<string, unknown> = {
+      select: () => b,
+      eq: () => b,
+      update,
+      then: (resolve: (r: unknown) => unknown) =>
+        resolve({ count: null, error: { message: 'timeout' } }),
+    };
+    await expect(
+      finalizeBroadcastStatus({ from: () => b } as unknown as SupabaseClient, 'b-1'),
+    ).rejects.toThrow('timeout');
+    expect(update).not.toHaveBeenCalled();
+  });
+
   it('leaves a capped pass in "sending" while recipients are still pending', async () => {
     const writes: { update?: Record<string, unknown> } = {};
     await finalizeBroadcastStatus(statusDb({ pending: 25 }, 1025, writes), 'b-1');

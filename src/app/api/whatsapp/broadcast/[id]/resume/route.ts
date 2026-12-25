@@ -18,16 +18,13 @@ import { NextResponse } from 'next/server';
 import { after } from 'next/server';
 
 import { requireRole, toErrorResponse } from '@/lib/auth/account';
-import {
-  BroadcastError,
-  deliverBroadcast,
-  finalizeBroadcastStatus,
-} from '@/lib/whatsapp/broadcast-core';
+import { BroadcastError } from '@/lib/whatsapp/broadcast-core';
 import {
   claimBroadcastDelivery,
   markBroadcastSending,
   planBroadcastResume,
   releaseBroadcastDelivery,
+  runLockedDelivery,
   RESUME_SCOPES,
   type ResumeScope,
 } from '@/lib/whatsapp/broadcast-resume';
@@ -41,13 +38,14 @@ import { getT } from '@/lib/i18n/translate';
 
 const t = getT('Api');
 
-// The fan-out below is sequential over up to 1 000 recipients.
+// The fan-out below covers up to 1 000 recipients.
 export const maxDuration = 300;
 
 export async function POST(
   request: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  const startedAt = Date.now();
   let claimedId: string | null = null;
 
   try {
@@ -98,21 +96,7 @@ export async function POST(
     // Service-role client for the fan-out: it outlives the request, and
     // every id in the plan was already resolved through an
     // account-scoped read above.
-    const admin = supabaseAdmin();
-    after(async () => {
-      try {
-        await deliverBroadcast(admin, plan);
-      } catch (err) {
-        console.error(
-          '[broadcast-resume] delivery threw:',
-          err instanceof Error ? err.message : err
-        );
-        // Don't leave it mid-flight — settle whatever did land.
-        await finalizeBroadcastStatus(admin, id).catch(() => {});
-      } finally {
-        await releaseBroadcastDelivery(admin, id);
-      }
-    });
+    after(() => runLockedDelivery(supabaseAdmin(), plan, startedAt));
 
     return NextResponse.json(
       {

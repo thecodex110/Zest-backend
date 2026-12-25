@@ -18,17 +18,18 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js';
 
-import { sendTemplateMessage } from '@/lib/whatsapp/meta-api';
 import { decrypt } from '@/lib/whatsapp/encryption';
+import { parseInternationalPhone } from '@/lib/whatsapp/phone-utils';
 import {
-  parseInternationalPhone,
-  phoneVariants,
-  isRecipientNotAllowedError,
-} from '@/lib/whatsapp/phone-utils';
+  PARALLEL_SENDS,
+  saveRecipientResult,
+  sendTemplateToPhone,
+} from '@/lib/whatsapp/broadcast-send';
 import { resolveTemplateRow } from '@/lib/whatsapp/template-body';
 import { queryAccountWhatsAppConfig } from '@/lib/whatsapp/config-selector';
 import type { MessageTemplate } from '@/types';
-import { findOrCreateContact } from '@/lib/api/v1/contacts';
+import { findOrCreateContactIds } from '@/lib/contacts/bulk';
+import { runParallel } from '@/lib/parallel';
 
 /** Thrown by createBroadcast on a caller-visible failure; route maps it. */
 export class BroadcastError extends Error {
@@ -72,6 +73,8 @@ export interface BroadcastPlan {
   phoneNumberId: string;
   accessToken: string;
   templateRow: MessageTemplate | null;
+  /** Header media picked for this campaign instead of the template's own. */
+  headerMediaUrl?: string | null;
   planned: PlannedRecipient[];
   /** Phones rejected up front (invalid E.164) — counted as failed. */
   rejected: number;
@@ -158,26 +161,35 @@ export async function createBroadcast(
   // `to` is raw integrator input, so the leading `+` is required — a
   // national-format number would otherwise be delivered to whichever
   // country its leading digits spell (issue #586).
-  const resolved: { contactId: string; phone: string; params: string[] }[] = [];
-  let rejected = 0;
+  const valid: { phone: string; params: string[] }[] = [];
   for (const r of recipients) {
-    const to = typeof r.to === 'string' ? r.to : '';
-    const sanitized = parseInternationalPhone(to);
-    if (!sanitized) {
-      rejected++;
-      continue;
-    }
-    const { id } = await findOrCreateContact(db, accountId, auditUserId, {
-      phone: to,
-    });
-    resolved.push({
-      contactId: id,
-      phone: sanitized,
+    const phone = parseInternationalPhone(typeof r.to === 'string' ? r.to : '');
+    if (!phone) continue;
+    valid.push({
+      phone,
       params: Array.isArray(r.params)
         ? r.params.filter((p): p is string => typeof p === 'string')
         : [],
     });
   }
+  const rejected = recipients.length - valid.length;
+
+  let contactIds: Map<string, string>;
+  try {
+    contactIds = await findOrCreateContactIds(
+      db,
+      accountId,
+      auditUserId,
+      valid.map((r) => r.phone)
+    );
+  } catch (err) {
+    console.error('[broadcast-core] resolving contacts failed:', err);
+    throw new BroadcastError('internal', 'Failed to resolve recipients', 500);
+  }
+  const resolved = valid.map((r) => ({
+    ...r,
+    contactId: contactIds.get(r.phone)!,
+  }));
 
   // Collapse recipients that resolved to the SAME contact (the caller
   // listed a phone twice, or two numbers fuzzy-matched to one contact).
@@ -227,6 +239,7 @@ export async function createBroadcast(
       // Frozen per-recipient params (migration 038) — without them a
       // resume of this broadcast has no way to reconstruct {{1}}.
       p_template_params: deduped.map((r) => r.params),
+      p_phone_number_id: config.phone_number_id,
     }
   );
   if (createErr || !createdRows || createdRows.length === 0) {
@@ -263,8 +276,10 @@ export async function createBroadcast(
 /**
  * Fan out a {@link BroadcastPlan}: send each recipient's template
  * (phone-variant retry) and stamp its `broadcast_recipients` row.
- * Best-effort per recipient — one failure never aborts the rest.
- * Designed to run inside `after()`.
+ * A recipient Meta refuses never aborts the rest; a result that cannot
+ * be saved does, because sending on would message people twice later.
+ * Recipients not reached before `stopAt` stay 'pending' for a resume.
+ * Designed to run inside `after()`, holding the delivery lock.
  *
  * The per-status count columns on `broadcasts` are owned by the DB
  * aggregate trigger (migrations 003/005): each recipient-row update
@@ -275,56 +290,25 @@ export async function createBroadcast(
  */
 export async function deliverBroadcast(
   db: SupabaseClient,
-  plan: BroadcastPlan
+  plan: BroadcastPlan,
+  stopAt: number = Infinity
 ): Promise<void> {
-  for (const recipient of plan.planned) {
-    const variants = phoneVariants(recipient.phone);
-    let sentMessageId: string | null = null;
-    let lastError: string | null = null;
-
-    for (const variant of variants) {
-      try {
-        const result = await sendTemplateMessage({
-          phoneNumberId: plan.phoneNumberId,
-          accessToken: plan.accessToken,
-          to: variant,
-          accountId: plan.accountId,
-          templateName: plan.templateName,
-          language: plan.templateLanguage,
-          template: plan.templateRow ?? undefined,
-          params: recipient.params,
-        });
-        sentMessageId = result.messageId;
-        lastError = null;
-        break;
-      } catch (error) {
-        const message = error instanceof Error ? error.message : 'Unknown error';
-        lastError = message;
-        // Only a "recipient not allowed" error is worth another variant.
-        if (!isRecipientNotAllowedError(message)) break;
-      }
-    }
-
-    if (sentMessageId) {
-      await db
-        .from('broadcast_recipients')
-        .update({
-          status: 'sent',
-          sent_at: new Date().toISOString(),
-          whatsapp_message_id: sentMessageId,
-          error_message: null,
-        })
-        .eq('id', recipient.recipientRowId);
-    } else {
-      await db
-        .from('broadcast_recipients')
-        .update({
-          status: 'failed',
-          error_message: lastError || 'Unknown error',
-        })
-        .eq('id', recipient.recipientRowId);
-    }
-  }
+  await runParallel(plan.planned, PARALLEL_SENDS, async (recipient) => {
+    if (Date.now() >= stopAt) return;
+    const result = await sendTemplateToPhone(recipient.phone, {
+      phoneNumberId: plan.phoneNumberId,
+      accessToken: plan.accessToken,
+      accountId: plan.accountId,
+      templateName: plan.templateName,
+      language: plan.templateLanguage,
+      template: plan.templateRow ?? undefined,
+      messageParams: plan.headerMediaUrl
+        ? { headerMediaUrl: plan.headerMediaUrl }
+        : undefined,
+      params: recipient.params,
+    });
+    await saveRecipientResult(db, recipient.recipientRowId, result);
+  });
 
   await finalizeBroadcastStatus(db, plan.broadcastId);
 }
@@ -347,11 +331,13 @@ export async function finalizeBroadcastStatus(
   broadcastId: string
 ): Promise<void> {
   const countWhere = async (status: string): Promise<number> => {
-    const { count } = await db
+    const { count, error } = await db
       .from('broadcast_recipients')
       .select('id', { count: 'exact', head: true })
       .eq('broadcast_id', broadcastId)
       .eq('status', status);
+    // Unknown is not zero: "nothing pending" would hide the Resume button.
+    if (error) throw new Error(`counting recipients failed: ${error.message}`);
     return count ?? 0;
   };
 
@@ -360,16 +346,22 @@ export async function finalizeBroadcastStatus(
   if ((await countWhere('pending')) > 0) return;
 
   const failed = await countWhere('failed');
-  const { count: total } = await db
+  const { count: total, error: totalError } = await db
     .from('broadcast_recipients')
     .select('id', { count: 'exact', head: true })
     .eq('broadcast_id', broadcastId);
+  if (totalError) {
+    throw new Error(`counting recipients failed: ${totalError.message}`);
+  }
 
-  await db
+  const { error: updateError } = await db
     .from('broadcasts')
     .update({
       status: failed > 0 && failed === (total ?? 0) ? 'failed' : 'sent',
       updated_at: new Date().toISOString(),
     })
     .eq('id', broadcastId);
+  if (updateError) {
+    throw new Error(`closing the broadcast failed: ${updateError.message}`);
+  }
 }

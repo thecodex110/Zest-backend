@@ -105,6 +105,8 @@ function heldLeaseOrThrow(result: DeliveryLeaseResult): string {
 
 interface BroadcastApiResult {
   phone: string;
+  recipient_id?: string;
+  saved?: boolean;
   status: 'sent' | 'failed';
   whatsapp_message_id?: string;
   error?: string;
@@ -332,6 +334,8 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
           template_name: payload.template.name,
           template_language: payload.template.language ?? 'en_US',
           template_variables: payload.variables,
+          // A resume sends the same picture, not the template's sample.
+          header_media_url: payload.headerMediaUrl?.trim() || null,
           audience_filter: {
             type: payload.audience.type,
             tagIds: payload.audience.tagIds,
@@ -465,6 +469,7 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
         const apiRecipients = batch
           .filter((r) => r.contact?.phone)
           .map((r) => ({
+            recipient_id: r.id,
             phone: r.contact!.phone as string,
             // Read back off the row rather than re-resolved, so this
             // pass and any later resume send identical params.
@@ -512,14 +517,14 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
             await keepDeliveryLease();
           }
 
-          const resultsByPhone = new Map<string, BroadcastApiResult>();
-          for (const r of (data.results ?? []) as BroadcastApiResult[]) {
-            resultsByPhone.set(r.phone, r);
-          }
+          const resultsById = new Map(
+            (data.results ?? []).map((r) => [r.recipient_id, r]),
+          );
 
           for (const recipient of batch) {
-            const phone = recipient.contact?.phone;
-            const result = phone ? resultsByPhone.get(phone) : undefined;
+            const result = resultsById.get(recipient.id);
+            if (result?.status === 'failed') failedCount++;
+            if (result?.saved) continue;
 
             if (!result) {
               failedCount++;
@@ -544,7 +549,6 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
                 })
                 .eq('id', recipient.id);
             } else {
-              failedCount++;
               await supabase
                 .from('broadcast_recipients')
                 .update({
@@ -559,16 +563,20 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
             interruption = err.interruption;
             break;
           }
-          for (const recipient of batch) {
-            failedCount++;
-            await supabase
-              .from('broadcast_recipients')
-              .update({
-                status: 'failed',
-                error_message: err instanceof Error ? err.message : t('unknownError'),
-              })
-              .eq('id', recipient.id);
-          }
+          // The request may have died after the server sent and recorded
+          // some of these, so only rows it never got to are failed.
+          failedCount += batch.length;
+          await supabase
+            .from('broadcast_recipients')
+            .update({
+              status: 'failed',
+              error_message: err instanceof Error ? err.message : t('unknownError'),
+            })
+            .in(
+              'id',
+              batch.map((r) => r.id),
+            )
+            .eq('status', 'pending');
         }
 
         const progressPct =

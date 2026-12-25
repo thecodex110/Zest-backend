@@ -3110,7 +3110,9 @@
       "recipientsRequired": "Provide either `recipients` (preferred) or `phone_numbers` — must be a non-empty array",
       "templateNameRequired": "template_name is required",
       "templateMalformed": "Template row is malformed locally — run \"Sync from Meta\" in Settings to repair it before broadcasting.",
-      "invalidPhoneFormat": "Invalid phone number format"
+      "invalidPhoneFormat": "Invalid phone number format",
+      "tooManyRecipients": "A request can carry at most {max} recipients",
+      "invalidRecipients": "Every recipient needs a `phone`, and a `recipient_id` must belong to one of your broadcasts"
     },
     "whatsappConfig": {
       "fetchFailed": "Failed to fetch configuration",

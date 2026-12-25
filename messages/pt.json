@@ -3110,7 +3110,9 @@
       "recipientsRequired": "Informe `recipients` (preferencial) ou `phone_numbers` — deve ser uma lista não vazia",
       "templateNameRequired": "O nome do modelo é obrigatório",
       "templateMalformed": "O registro local do modelo está corrompido — use \"Sincronizar da Meta\" em Configurações para corrigi-lo antes de disparar.",
-      "invalidPhoneFormat": "Formato de número de telefone inválido"
+      "invalidPhoneFormat": "Formato de número de telefone inválido",
+      "tooManyRecipients": "Uma solicitação pode levar no máximo {max} destinatários",
+      "invalidRecipients": "Cada destinatário precisa de um `phone`, e um `recipient_id` deve pertencer a uma das suas transmissões"
     },
     "whatsappConfig": {
       "fetchFailed": "Falha ao buscar a configuração",

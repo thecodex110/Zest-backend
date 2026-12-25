@@ -18,7 +18,12 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js';
 
-import { BroadcastError, type BroadcastPlan } from '@/lib/whatsapp/broadcast-core';
+import {
+  BroadcastError,
+  deliverBroadcast,
+  finalizeBroadcastStatus,
+  type BroadcastPlan,
+} from '@/lib/whatsapp/broadcast-core';
 import { DELIVERY_LOCK_STALE_MS } from '@/lib/whatsapp/broadcast-delivery-lease';
 import { chunk } from '@/lib/supabase/paged-query';
 import { decrypt } from '@/lib/whatsapp/encryption';
@@ -145,7 +150,7 @@ export async function planBroadcastResume(
 ): Promise<ResumePlan> {
   const { data: broadcast, error: bcError } = await db
     .from('broadcasts')
-    .select('id, template_name, template_language')
+    .select('id, template_name, template_language, phone_number_id, header_media_url')
     .eq('id', broadcastId)
     .eq('account_id', accountId)
     .maybeSingle();
@@ -203,13 +208,17 @@ export async function planBroadcastResume(
   }
 
   for (const ids of chunk(unsendable)) {
-    await db
+    const { error } = await db
       .from('broadcast_recipients')
       .update({
         status: 'failed',
         error_message: 'No valid phone number on contact',
       })
       .in('id', ids);
+    if (error) {
+      console.error('[broadcast-resume] marking unsendable failed:', error.message);
+      throw new BroadcastError('internal', 'Failed to update recipients', 500);
+    }
   }
 
   const slice = sendable.slice(0, RESUME_MAX_PER_REQUEST);
@@ -229,7 +238,11 @@ export async function planBroadcastResume(
   const { data: config, error: configError } = await queryAccountWhatsAppConfig<{
     phone_number_id: string;
     access_token: string;
-  }>(db, accountId, { columns: '*' });
+  }>(db, accountId, {
+    columns: '*',
+    // The number the first pass used, so replies land in the same chat.
+    phoneNumberId: broadcast.phone_number_id,
+  });
   if (configError || !config) {
     throw new BroadcastError(
       'whatsapp_not_configured',
@@ -260,6 +273,7 @@ export async function planBroadcastResume(
     phoneNumberId: config.phone_number_id,
     accessToken: decrypt(config.access_token),
     templateRow: resolvedTemplate.row,
+    headerMediaUrl: broadcast.header_media_url,
     planned: slice.map((row) => ({
       recipientRowId: row.id,
       phone: sanitizePhoneForMeta(contactPhone(row) ?? ''),
@@ -282,8 +296,36 @@ export async function markBroadcastSending(
   db: SupabaseClient,
   broadcastId: string
 ): Promise<void> {
-  await db
+  const { error } = await db
     .from('broadcasts')
     .update({ status: 'sending', updated_at: new Date().toISOString() })
     .eq('id', broadcastId);
+  if (error) console.error('[broadcast-resume] marking sending failed:', error.message);
+}
+
+/** Stop starting sends this long into a pass, leaving time to record it. */
+export const DELIVERY_BUDGET_MS = 270_000;
+
+/**
+ * Deliver a plan whose broadcast this caller has locked, then settle its
+ * status and give the lock back, whatever happens. Never throws; made for
+ * `after()` on a route with `maxDuration = 300`.
+ */
+export async function runLockedDelivery(
+  db: SupabaseClient,
+  plan: BroadcastPlan,
+  startedAt: number = Date.now()
+): Promise<void> {
+  try {
+    await deliverBroadcast(db, plan, startedAt + DELIVERY_BUDGET_MS);
+  } catch (err) {
+    console.error(
+      '[broadcast] delivery stopped early:',
+      err instanceof Error ? err.message : err
+    );
+    // Settle whatever did go out.
+    await finalizeBroadcastStatus(db, plan.broadcastId).catch(() => {});
+  } finally {
+    await releaseBroadcastDelivery(db, plan.broadcastId);
+  }
 }

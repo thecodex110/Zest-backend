@@ -25,23 +25,13 @@
 import { after } from 'next/server';
 
 import { requireApiKey } from '@/lib/auth/api-context';
-
-// The `after()` fan-out below sends to every recipient sequentially and
-// runs within this route's max duration (the same constraint the
-// webhook route documents). Give it headroom beyond the platform
-// default so a modest batch isn't cut off mid-send — which would leave
-// recipient rows 'pending' and the broadcast stuck 'sending'. This is a
-// bound, not a guarantee: a near-cap (MAX_RECIPIENTS) audience can
-// still exceed 60s, so very large sends should be split across
-// requests. A durable queue/cron drain is the complete fix (follow-up).
-export const maxDuration = 60;
 import { ok, fail, toApiErrorResponse } from '@/lib/api/v1/respond';
 import { resolveAuditUserId, ContactError } from '@/lib/api/v1/contacts';
 import {
   createBroadcast,
-  deliverBroadcast,
   BroadcastError,
 } from '@/lib/whatsapp/broadcast-core';
+import { runLockedDelivery } from '@/lib/whatsapp/broadcast-resume';
 import {
   EntitlementError,
   assertEntitlement,
@@ -49,7 +39,12 @@ import {
 } from '@/lib/commercial/entitlements';
 import { resolveAccountWhatsAppConfig } from '@/lib/whatsapp/config-selector';
 
+// The `after()` fan-out runs within this. Whoever is not reached in time
+// stays 'pending', and Resume in the dashboard sends to them.
+export const maxDuration = 300;
+
 export async function POST(request: Request) {
+  const startedAt = Date.now();
   try {
     const ctx = await requireApiKey(request, 'broadcasts:send');
 
@@ -108,7 +103,7 @@ export async function POST(request: Request) {
     // Fan out after the response is sent. Uses the same service-role
     // client — no request-scoped auth needed for the Meta calls or
     // the account-scoped row updates.
-    after(() => deliverBroadcast(ctx.supabase, plan));
+    after(() => runLockedDelivery(ctx.supabase, plan, startedAt));
 
     return ok(
       {
