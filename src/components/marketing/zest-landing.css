@@ -1,0 +1,23 @@
+/* Scoped styles for Zest public marketing canvas */
+.zl {
+  overflow-x: clip;
+  --zl-ink: #17181A;
+  --zl-ink-soft: #62666D;
+  --zl-paper: #F4F5F6;
+  --zl-silver: #E4E7EB;
+  --zl-white: #FFFFFF;
+  --zl-line: #DADCE0;
+  --zl-yellow: #FFD426;
+  --zl-yellow-hover: #F2C313;
+  --zl-yellow-soft: #FFF5CC;
+}
+
+.zl main [id] {
+  scroll-margin-top: 88px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .zl * {
+    scroll-behavior: auto !important;
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "zest-mcp",
+  "description": "Drive a Zest WhatsApp Sales CRM workspace from Claude, Cursor, and other MCP clients.",
+  "version": "0.1.1",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "wacrm-mcp",
+      "version": "0.1.1",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "ZEST_BASE_URL",
+          "description": "Base URL of your Zest instance, e.g. https://crm.example.com (legacy alias: WACRM_BASE_URL).",
+          "isRequired": true,
+          "isSecret": false,
+          "format": "string"
+        },
+        {
+          "name": "ZEST_API_KEY",
+          "description": "Zest API key (Settings → API keys, prefix wacrm_live_). Its scopes decide what is allowed (legacy alias: WACRM_API_KEY).",
+          "isRequired": true,
+          "isSecret": true,
+          "format": "string"
+        },
+        {
+          "name": "ZEST_ENABLE_WRITES",
+          "description": "Set to true to expose contact create/update and message sending. Read-only when unset (legacy alias: WACRM_ENABLE_WRITES).",
+          "isRequired": false,
+          "isSecret": false,
+          "format": "string"
+        },
+        {
+          "name": "ZEST_ENABLE_BROADCASTS",
+          "description": "Set to true to expose the mass-broadcast tool. Requires ZEST_ENABLE_WRITES / WACRM_ENABLE_WRITES (legacy alias: WACRM_ENABLE_BROADCASTS).",
+          "isRequired": false,
+          "isSecret": false,
+          "format": "string"
+        }
+      ]
+    }
+  ]
+}
