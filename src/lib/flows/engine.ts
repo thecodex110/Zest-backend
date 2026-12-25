@@ -40,6 +40,7 @@ import {
   engineSendText,
 } from "./meta-send";
 import { decideFallback, resolveFallbackPolicy } from "./fallback";
+import { isUniqueViolation } from "@/lib/contacts/dedupe";
 import { addContactTagAndDispatch } from "@/lib/contacts/tag-events";
 import { removeContactTag } from "@/lib/contacts/tag-write";
 import { checkRunTimeout, markRunTimedOut, type RunTimeoutCheck } from "./timeout";
@@ -105,9 +106,14 @@ export function matchesKeywordTrigger(
   const matchType = cfg.match_type ?? "contains";
   const haystack = cfg.case_sensitive ? text : text.toLowerCase();
   for (const raw of cfg.keywords) {
-    if (!raw) continue;
+    if (!raw?.trim()) continue;
     const needle = cfg.case_sensitive ? raw : raw.toLowerCase();
-    if (matchType === "exact" ? haystack === needle : haystack.includes(needle)) {
+    // Phone keyboards leave a space after a suggested word.
+    if (
+      matchType === "exact"
+        ? haystack.trim() === needle.trim()
+        : haystack.includes(needle)
+    ) {
       return true;
     }
   }
@@ -242,10 +248,7 @@ async function loadActiveRunForContact(
     .eq("status", "active")
     .order("started_at", { ascending: false })
     .limit(1);
-  if (error) {
-    console.error("[flows] loadActiveRunForContact error:", error.message);
-    return null;
-  }
+  if (error) throw new Error(`loadActiveRunForContact failed: ${error.message}`);
   const rows = (data as FlowRunRow[] | null) ?? [];
   return rows[0] ?? null;
 }
@@ -313,38 +316,22 @@ async function logEvent(
 }
 
 /**
- * Idempotency check — has a `reply_received` event with this Meta
- * message_id already been recorded for any of the contact's flow
- * runs? If yes, the inbound is a duplicate (Meta retry) and we
- * exit without re-advancing.
- *
- * Implementation note: scoped to runs belonging to this user/contact
- * so the lookup is cheap (the index on flow_run_events(flow_run_id,
- * event_type) plus the small set of runs per contact).
+ * Has this Meta message already moved the run? A replayed delivery must
+ * not advance it a second time. Only the active run matters: it is the
+ * only one this message could advance.
  */
 async function isDuplicateInbound(
   db: AdminClient,
-  accountId: string,
-  contactId: string,
+  runId: string,
   metaMessageId: string,
 ): Promise<boolean> {
-  // Fetch ALL run ids for this contact in this account (active +
-  // historical). Bounded by how many flows the customer has been
-  // through — small.
-  const { data: runs } = await db
-    .from("flow_runs")
-    .select("id")
-    .eq("account_id", accountId)
-    .eq("contact_id", contactId);
-  if (!runs?.length) return false;
-  const runIds = runs.map((r) => (r as { id: string }).id);
-
-  const { count } = await db
+  const { count, error } = await db
     .from("flow_run_events")
     .select("id", { count: "exact", head: true })
-    .in("flow_run_id", runIds)
+    .eq("flow_run_id", runId)
     .eq("event_type", "reply_received")
     .filter("payload->>meta_message_id", "eq", metaMessageId);
+  if (error) throw new Error(`isDuplicateInbound failed: ${error.message}`);
   return (count ?? 0) > 0;
 }
 
@@ -373,9 +360,9 @@ async function findEntryFlow(
     .eq("account_id", accountId)
     .eq("status", "active")
     .order("created_at", { ascending: true });
-  if (error || !flows) return null;
+  if (error) throw new Error(`findEntryFlow failed: ${error.message}`);
 
-  const typed = flows as FlowRow[];
+  const typed = (flows ?? []) as FlowRow[];
   for (const flow of typed) {
     if (flow.trigger_type === "keyword") {
       const cfg = flow.trigger_config as KeywordTriggerConfig;
@@ -503,17 +490,36 @@ async function executeHandoff(
     updated_at: new Date().toISOString(),
   };
   if (cfg.assign_to) convUpdate.assigned_agent_id = cfg.assign_to;
-  if (run.conversation_id) {
-    await db
-      .from("conversations")
-      .update(convUpdate)
-      .eq("id", run.conversation_id);
-  }
+  await updateRunConversation(db, run, node.node_key, convUpdate);
   await logEvent(db, run.id, "handoff", node.node_key, {
     note: cfg.note ?? null,
     assigned_to: cfg.assign_to ?? null,
   });
   await endRun(db, run.id, "handed_off", "handoff_node");
+}
+
+/**
+ * Hand the chat to a person. If that fails the run still ends, but the
+ * event log says why nobody was told.
+ */
+async function updateRunConversation(
+  db: AdminClient,
+  run: FlowRunRow,
+  nodeKey: string | null,
+  patch: Record<string, unknown>,
+): Promise<void> {
+  if (!run.conversation_id) return;
+  const { error } = await db
+    .from("conversations")
+    .update(patch)
+    .eq("id", run.conversation_id)
+    .eq("account_id", run.account_id);
+  if (error) {
+    await logEvent(db, run.id, "error", nodeKey, {
+      reason: "handoff_update_failed",
+      detail: error.message,
+    });
+  }
 }
 
 /**
@@ -538,11 +544,13 @@ async function evaluateConditionNode(
     const v = run.vars[cfg.subject_key];
     subjectValue = typeof v === "string" ? v : v === undefined ? undefined : String(v);
   } else if (cfg.subject === "tag") {
-    const { count } = await db
+    const { count, error } = await db
       .from("contact_tags")
       .select("contact_id", { count: "exact", head: true })
       .eq("contact_id", run.contact_id!)
       .eq("tag_id", cfg.subject_key);
+    // Without an answer neither branch is right, so fail the node.
+    if (error) throw new Error(error.message);
     // For tags, "present" really is the only meaningful test — the
     // `present`/`absent` operators are the natural fit. equals/contains
     // against a tag UUID would still work mechanically (compare its
@@ -554,11 +562,13 @@ async function evaluateConditionNode(
     if (!ALLOWED.includes(cfg.subject_key as AllowedField)) {
       throw new Error(`unsupported contact_field: ${cfg.subject_key}`);
     }
-    const { data } = await db
+    const { data, error } = await db
       .from("contacts")
       .select(cfg.subject_key)
       .eq("id", run.contact_id!)
+      .eq("account_id", run.account_id)
       .maybeSingle();
+    if (error) throw new Error(error.message);
     const raw = (data as Record<string, unknown> | null)?.[cfg.subject_key];
     subjectValue = typeof raw === "string" && raw.length > 0 ? raw : undefined;
   }
@@ -606,7 +616,7 @@ async function endRun(
   status: "completed" | "handed_off" | "cancelled" | "failed",
   reason: string,
 ): Promise<void> {
-  await db
+  const { error } = await db
     .from("flow_runs")
     .update({
       status,
@@ -615,6 +625,8 @@ async function endRun(
     })
     .eq("id", runId)
     .eq("status", "active");
+  // The run stays active until the timeout sweep closes it.
+  if (error) console.error("[flows] endRun error:", error.message);
 }
 
 // ============================================================
@@ -1004,8 +1016,7 @@ export async function dispatchInboundToFlows(
       ownedRunId = activeRun.id;
       const dupe = await isDuplicateInbound(
         db,
-        input.accountId,
-        input.contactId,
+        activeRun.id,
         input.message.meta_message_id,
       );
       if (dupe) {
@@ -1029,7 +1040,7 @@ export async function dispatchInboundToFlows(
         now,
       });
       if (!closure) {
-        return handleReplyForActiveRun(
+        return await handleReplyForActiveRun(
           db,
           activeRun,
           runFlow!,
@@ -1052,7 +1063,7 @@ export async function dispatchInboundToFlows(
       return { consumed: false, outcome: "no_match" };
     }
     const nodes = await loadAllNodes(db, flow.id);
-    return startNewRun(db, flow, input, nodes);
+    return await startNewRun(db, flow, input, nodes);
   } catch (err) {
     console.error(
       "[flows] dispatchInboundToFlows threw:",
@@ -1197,12 +1208,10 @@ async function handleReplyForActiveRun(
     return { consumed: true, flow_run_id: run.id, outcome: "fallback_fired" };
   }
   if (action.type === "handoff") {
-    if (run.conversation_id) {
-      await db
-        .from("conversations")
-        .update({ status: "pending", updated_at: new Date().toISOString() })
-        .eq("id", run.conversation_id);
-    }
+    await updateRunConversation(db, run, currentNode.node_key, {
+      status: "pending",
+      updated_at: new Date().toISOString(),
+    });
     await logEvent(db, run.id, "handoff", run.current_node_key, {
       reason: "fallback_exhausted",
     });
@@ -1282,8 +1291,7 @@ async function startNewRun(
     .maybeSingle();
   if (insErr) {
     // 23505 = unique_violation → another webhook is starting the run.
-    const msg = insErr.message ?? "";
-    if (msg.includes("23505") || msg.includes("duplicate key")) {
+    if (isUniqueViolation(insErr)) {
       return { consumed: true, outcome: "duplicate_inbound_ignored" };
     }
     console.error("[flows] startNewRun insert error:", insErr.message);

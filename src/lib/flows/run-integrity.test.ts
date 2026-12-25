@@ -265,6 +265,33 @@ describe("dispatchInboundToFlows run integrity", () => {
     expect(run("run-1")).toMatchObject({ status: "active", current_node_key: "menu" });
   });
 
+  it("never throws, even when a node is broken", async () => {
+    setup("active");
+    Object.assign(h.tables.flow_nodes.find((n) => n.node_key === "thanks")!, {
+      node_type: "start",
+      config: null,
+    });
+    await expect(dispatch(tap("m-1"))).resolves.toMatchObject({ outcome: "run_error" });
+  });
+
+  it("does not advance when it cannot tell whether the tap was already handled", async () => {
+    setup("active");
+    h.failingTables.add("flow_run_events");
+    expect(await dispatch(tap("m-1"))).toMatchObject({ outcome: "run_error" });
+    expect(h.sendText).not.toHaveBeenCalled();
+  });
+
+  it("ignores a replay of the tap that already moved the run", async () => {
+    setup("active");
+    h.tables.flow_run_events.push({
+      flow_run_id: "run-1",
+      event_type: "reply_received",
+      payload: { meta_message_id: "m-1" },
+    });
+    expect(await dispatch(tap("m-1"))).toMatchObject({ outcome: "duplicate_inbound_ignored" });
+    expect(h.sendText).not.toHaveBeenCalled();
+  });
+
   it("leaves the message to other handlers when no run exists and flows cannot be read", async () => {
     setup("active");
     h.tables.flow_runs = [];
