@@ -82,7 +82,9 @@ After Vercel assigns your live domain (for example `https://your-app.vercel.app`
   - `/api/workers/send-roi-receipts` on the 1st, 2nd and 3rd at 03:00 UTC (`0 3 1-3 * *`). Each workspace gets one receipt a month; the later runs only send receipts that failed before
   - Note: set `CRON_SECRET` in Vercel Environment Variables so Vercel automatically sends the matching Bearer token to scheduled cron invocations.
 - **Broadcast Resume (`src/app/api/whatsapp/broadcast/[id]/resume/route.ts`):** Sets `export const maxDuration = 300`; actual execution ceiling depends on your Vercel plan and Fluid Compute settings.
-- **Automation & Flow Crons (`/api/automations/cron` & `/api/flows/cron`):** Authenticate with header `x-cron-secret: <AUTOMATION_CRON_SECRET>`. Because Vercel's built-in `crons` scheduler sends `Authorization: Bearer` instead of custom headers (and Hobby plans limit cron frequency to daily), trigger these endpoints from an external scheduler or GitHub Actions workflow every 5 minutes if using timed Wait steps or abandoned-flow timeouts.
+- **Automation & Flow Crons (`/api/automations/cron` & `/api/flows/cron`):** Run timed Wait steps and close abandoned flows. They accept Vercel's `Authorization: Bearer <CRON_SECRET>` and, for any other scheduler, `x-cron-secret: <AUTOMATION_CRON_SECRET>`.
+  - `vercel.json` calls each once a day, the most a Hobby plan allows. That is only a safety net: a "wait 10 minutes" step would continue hours late.
+  - On Vercel Pro, change both schedules to `*/5 * * * *`. On Hobby, have an external scheduler call them every 5 minutes with the `x-cron-secret` header.
 
 ---
 
