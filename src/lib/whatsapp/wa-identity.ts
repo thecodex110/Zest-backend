@@ -101,6 +101,27 @@ function cleanBsuid(value: string | undefined): string | null {
 }
 
 /**
+ * The `contacts[]` entry that describes a message's sender.
+ *
+ * Meta lists each sender once per delivery, so the two arrays do not line
+ * up: three messages from two people come with two contacts. Matching by
+ * position would attach one customer's name and user id to another's
+ * message. Returns undefined when nothing identifies the sender; the
+ * fields on the message itself are then enough.
+ */
+export function contactPayloadForMessage(
+  message: WaMessageIdentityPayload,
+  contacts: readonly WaContactPayload[],
+): WaContactPayload | undefined {
+  const match = contacts.find(
+    (contact) =>
+      (!!message.from_user_id && contact.user_id === message.from_user_id) ||
+      (!!message.from && contact.wa_id === message.from),
+  )
+  return match ?? (contacts.length === 1 ? contacts[0] : undefined)
+}
+
+/**
  * Collapse a message + its paired `contacts[]` entry into one identity.
  *
  * Both objects carry the same person under different field names; the

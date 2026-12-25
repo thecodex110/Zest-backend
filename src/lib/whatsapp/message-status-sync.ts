@@ -41,17 +41,14 @@ async function findAccountMessages(
   db: SupabaseClient,
   accountId: string,
   wamid: string,
-): Promise<AccountMessage[] | null> {
+): Promise<AccountMessage[]> {
   const { data, error } = await db
     .from('messages')
     .select('id, conversation_id, status, conversations!inner(account_id)')
     .eq('message_id', wamid)
     .eq('conversations.account_id', accountId)
 
-  if (error) {
-    console.error('[message-status] message lookup failed:', error.message)
-    return null
-  }
+  if (error) throw new Error(`message lookup failed: ${error.message}`)
   return (data ?? []) as AccountMessage[]
 }
 
@@ -80,10 +77,7 @@ async function advanceMessages(
     .in('status', statusesAdvanceableTo(status))
     .select('id, conversation_id')
 
-  if (error) {
-    console.error('[message-status] status update failed:', error.message)
-    return []
-  }
+  if (error) throw new Error(`message status update failed: ${error.message}`)
   return (data ?? []) as AdvancedMessage[]
 }
 
@@ -104,10 +98,7 @@ async function storePendingStatus(
     },
     { onConflict: 'account_id,wamid,status', ignoreDuplicates: true },
   )
-  if (error) {
-    console.error('[message-status] parking early status failed:', error.message)
-    return
-  }
+  if (error) throw new Error(`parking an early status failed: ${error.message}`)
 
   const { error: pruneError } = await db
     .from('pending_message_statuses')
@@ -118,12 +109,35 @@ async function storePendingStatus(
   }
 }
 
+/**
+ * Apply statuses that arrived before the message row existed.
+ *
+ * Runs right after a send, when WhatsApp already has the message. Never
+ * throws: an error here would be shown as a failed send and invite the
+ * agent to send it again.
+ */
 export async function applyPendingMessageStatuses(
   db: SupabaseClient,
   accountId: string,
   wamid: string,
 ): Promise<AdvancedMessage[]> {
   if (!wamid) return []
+  try {
+    return await foldPendingStatuses(db, accountId, wamid)
+  } catch (error) {
+    console.error(
+      '[message-status] applying early statuses failed:',
+      error instanceof Error ? error.message : error,
+    )
+    return []
+  }
+}
+
+async function foldPendingStatuses(
+  db: SupabaseClient,
+  accountId: string,
+  wamid: string,
+): Promise<AdvancedMessage[]> {
 
   const { data: pending, error } = await db
     .from('pending_message_statuses')
@@ -131,15 +145,12 @@ export async function applyPendingMessageStatuses(
     .eq('account_id', accountId)
     .eq('wamid', wamid)
 
-  if (error) {
-    console.error('[message-status] early status lookup failed:', error.message)
-    return []
-  }
+  if (error) throw new Error(`early status lookup failed: ${error.message}`)
   const parked = (pending ?? []) as PendingStatusRow[]
   if (parked.length === 0) return []
 
   const rows = await findAccountMessages(db, accountId, wamid)
-  if (!rows || rows.length === 0) return []
+  if (rows.length === 0) return []
 
   const advanced: AdvancedMessage[] = []
   for (const row of rows) {
@@ -172,6 +183,7 @@ export async function applyPendingMessageStatuses(
   return advanced
 }
 
+/** Apply one status from Meta. Throws on a database error so it is retried. */
 export async function applyMessageStatus(
   db: SupabaseClient,
   accountId: string,
@@ -179,11 +191,10 @@ export async function applyMessageStatus(
 ): Promise<AdvancedMessage[]> {
   if (!isMessageStatus(incoming.status)) return []
   const rows = await findAccountMessages(db, accountId, incoming.wamid)
-  if (!rows) return []
   if (rows.length > 0) {
     return advanceMessages(db, rows, incoming.status, incoming.failure)
   }
 
   await storePendingStatus(db, accountId, incoming)
-  return applyPendingMessageStatuses(db, accountId, incoming.wamid)
+  return foldPendingStatuses(db, accountId, incoming.wamid)
 }

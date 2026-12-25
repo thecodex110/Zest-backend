@@ -12,6 +12,8 @@ const h = vi.hoisted(() => ({
     // Result the message upsert's .select() resolves to. A genuine insert
     // returns the row; a replayed delivery conflicts and returns [].
     messageUpsertResult: [{ id: 'msg-1' }] as { id: string }[],
+    /** Errors the next message inserts resolve with, by Meta message id. */
+    messageUpsertErrors: {} as Record<string, string[]>,
     firstInboundUnclaimed: true,
     firstInboundClaims: 0,
     /** Row `lookupInternalIdByMetaId` resolves for a `context.id`. */
@@ -221,12 +223,14 @@ vi.mock('@supabase/supabase-js', () => ({
             // Idempotent insert: upsert(...).select('id')
             upsert: (row: Record<string, unknown>, options: unknown) => {
               h.state.upsertCalls.push({ row, options })
+              const failure = h.state.messageUpsertErrors[String(row.message_id)]?.shift()
               return {
                 select: () =>
-                  Promise.resolve({
-                    data: h.state.messageUpsertResult,
-                    error: null,
-                  }),
+                  Promise.resolve(
+                    failure
+                      ? { data: null, error: { message: failure } }
+                      : { data: h.state.messageUpsertResult, error: null },
+                  ),
               }
             },
           }
@@ -385,6 +389,7 @@ async function runStatusWebhook(status: Record<string, unknown>) {
 beforeEach(() => {
   vi.clearAllMocks()
   h.state.messageUpsertResult = [{ id: 'msg-1' }]
+  h.state.messageUpsertErrors = {}
   h.state.firstInboundUnclaimed = true
   h.state.firstInboundClaims = 0
   h.state.replyContextParent = null
@@ -1380,5 +1385,101 @@ describe('inbound webhook: first_inbound_message fires once', () => {
     h.state.messageUpsertResult = []
     await runWebhook()
     expect(h.state.firstInboundClaims).toBe(0)
+  })
+})
+
+describe('inbound webhook: several customers in one delivery', () => {
+  const ADA = { ...TEXT_MESSAGE, id: 'wamid.ADA', from: '15551230000' }
+  const BOB = { ...TEXT_MESSAGE, id: 'wamid.BOB', from: '15557770000' }
+  const CONTACTS = [
+    { wa_id: '15551230000', user_id: 'US.1111111111', profile: { name: 'Ada' } },
+    { wa_id: '15557770000', user_id: 'US.2222222222', profile: { name: 'Bob' } },
+  ]
+
+  function delivery(value: Record<string, unknown>) {
+    return signedPost(
+      JSON.stringify({
+        entry: [
+          {
+            changes: [
+              { field: 'messages', value: { metadata: { phone_number_id: 'pn-1' }, ...value } },
+            ],
+          },
+        ],
+      }),
+    )
+  }
+
+  async function deliver(value: Record<string, unknown>) {
+    vi.useFakeTimers()
+    try {
+      const res = await POST(delivery(value))
+      const work = Promise.all(h.state.afterCallbacks.map((cb) => cb()))
+      await vi.runAllTimersAsync()
+      await work
+      return res
+    } finally {
+      vi.useRealTimers()
+    }
+  }
+
+  const storedIds = () => h.state.upsertCalls.map((call) => call.row.message_id)
+
+  it('pairs each message with its own sender, not with the entry at the same position', async () => {
+    mockFindExistingContact.mockResolvedValue(null)
+    // Two messages from Ada, then one from Bob: three messages, two contacts.
+    await deliver({
+      contacts: CONTACTS,
+      messages: [ADA, { ...ADA, id: 'wamid.ADA2' }, BOB],
+    })
+
+    expect(
+      h.state.contactInserts.map((row) => [row.phone, row.name, row.wa_user_id]),
+    ).toEqual([
+      ['15551230000', 'Ada', 'US.1111111111'],
+      ['15551230000', 'Ada', 'US.1111111111'],
+      ['15557770000', 'Bob', 'US.2222222222'],
+    ])
+  })
+
+  it('stores a message that comes without a contacts array', async () => {
+    await deliver({ messages: [ADA] })
+    expect(storedIds()).toEqual(['wamid.ADA'])
+  })
+
+  it('still stores the later messages when one keeps failing', async () => {
+    h.state.messageUpsertErrors = { 'wamid.ADA': ['down', 'down', 'down'] }
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    await deliver({ contacts: CONTACTS, messages: [ADA, BOB] })
+    errors.mockRestore()
+
+    expect(storedIds()).toContain('wamid.BOB')
+  })
+
+  it('tries again after a passing database error instead of losing the message', async () => {
+    h.state.messageUpsertErrors = { 'wamid.ADA': ['connection reset'] }
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    await deliver({ contacts: CONTACTS, messages: [ADA] })
+    errors.mockRestore()
+
+    expect(storedIds()).toEqual(['wamid.ADA', 'wamid.ADA'])
+    expect(h.dispatchInboundToFlows).toHaveBeenCalledTimes(1)
+  })
+
+  it('still applies the later statuses when one fails', async () => {
+    h.applyMessageStatus.mockImplementation(async (_db, _account, incoming) => {
+      if (incoming.wamid === 'wamid.S1') throw new Error('down')
+      return []
+    })
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    await deliver({
+      statuses: [
+        { id: 'wamid.S1', status: 'delivered', timestamp: '1700000000', recipient_id: '1' },
+        { id: 'wamid.S2', status: 'delivered', timestamp: '1700000000', recipient_id: '2' },
+      ],
+    })
+    errors.mockRestore()
+
+    expect(h.applyMessageStatus.mock.calls.map((call) => call[2].wamid)).toContain('wamid.S2')
   })
 })
