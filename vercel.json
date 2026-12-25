@@ -7,6 +7,14 @@
     {
       "path": "/api/workers/send-roi-receipts",
       "schedule": "0 3 1-3 * *"
+    },
+    {
+      "path": "/api/automations/cron",
+      "schedule": "0 4 * * *"
+    },
+    {
+      "path": "/api/flows/cron",
+      "schedule": "0 5 * * *"
     }
   ]
 }

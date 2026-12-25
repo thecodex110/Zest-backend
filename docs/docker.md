@@ -131,5 +131,6 @@ app reads it from a header your proxy sets. Choose that header with
   Wait steps or flows, point an external scheduler at
   `GET /api/automations/cron` and `GET /api/flows/cron` on this
   deployment, sending the shared secret in the `x-cron-secret` header
-  (`AUTOMATION_CRON_SECRET`, see `.env.example`). Both return
+  (`AUTOMATION_CRON_SECRET`, see `.env.example`). Every 5 minutes is a
+  good interval. Both return
   503 until that variable is set.
