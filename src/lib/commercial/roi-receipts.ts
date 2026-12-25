@@ -60,6 +60,18 @@ export function isQualityDegradedDrop(
   return prev === "GREEN" && (current === "YELLOW" || current === "RED");
 }
 
+const HTML_ESCAPES: Record<string, string> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;",
+};
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (char) => HTML_ESCAPES[char]);
+}
+
 export function renderRoiReceiptHtml(input: {
   accountName: string;
   metrics: MonthlyRoiMetrics;
@@ -73,7 +85,7 @@ export function renderRoiReceiptHtml(input: {
   return `
     <div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;color:#17181A;line-height:1.5;">
       <h2 style="margin-bottom:4px;">Your Monthly Zest Savings Summary (${input.metrics.billingMonth})</h2>
-      <p style="color:#62666D;margin-top:0;">Workspace: ${input.accountName} · 0% Zest message markup</p>
+      <p style="color:#62666D;margin-top:0;">Workspace: ${escapeHtml(input.accountName)} · 0% Zest message markup</p>
       <table style="width:100%;border-collapse:collapse;margin:16px 0;font-size:14px;">
         <tr><td style="padding:8px;border-bottom:1px solid #DADCE0;">Sales Won</td><td style="padding:8px;border-bottom:1px solid #DADCE0;text-align:right;"><strong>${input.metrics.dealsWonCount} (₹${wonInr})</strong></td></tr>
         <tr><td style="padding:8px;border-bottom:1px solid #DADCE0;">Free 1,000 Service Replies Used</td><td style="padding:8px;border-bottom:1px solid #DADCE0;text-align:right;">${input.metrics.freeServiceUsed}</td></tr>
@@ -83,8 +95,8 @@ export function renderRoiReceiptHtml(input: {
       </table>
       <p style="font-size:12px;color:#64748B;">*Illustrative comparison vs a +25% markup BSP using verified Oct 1, 2026 India Meta rates. Zest adds 0% markup and zero exit lock-in.</p>
       <p style="margin-top:16px;">
-        <a href="${input.dashboardUrl}" style="color:#0369A1;font-weight:600;">Open Dashboard</a> ·
-        <a href="${input.billingUrl}" style="color:#0369A1;">Manage Billing / Export Data</a>
+        <a href="${escapeHtml(input.dashboardUrl)}" style="color:#0369A1;font-weight:600;">Open Dashboard</a> ·
+        <a href="${escapeHtml(input.billingUrl)}" style="color:#0369A1;">Manage Billing / Export Data</a>
       </p>
     </div>
   `.trim();

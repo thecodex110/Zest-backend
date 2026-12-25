@@ -6,7 +6,7 @@
     },
     {
       "path": "/api/workers/send-roi-receipts",
-      "schedule": "0 3 1 * *"
+      "schedule": "0 3 1-3 * *"
     }
   ]
 }
