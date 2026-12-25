@@ -2801,6 +2801,7 @@
       "conversationNotFound": "이 계정에서 대화를 찾을 수 없습니다"
     },
     "engine": {
+      "saveFailed": "{step} 저장 실패: {message}",
       "needsContact": "{step}에는 연락처가 필요합니다",
       "emptyText": "send_message의 텍스트가 비어 있습니다",
       "needsTemplateName": "send_template에는 template_name이 필요합니다",

@@ -176,10 +176,14 @@ export async function resumePendingExecution(pending: {
     .from('automations')
     .select('*')
     .eq('id', pending.automation_id)
-    .single()
+    .maybeSingle()
 
-  if (error || !automation) {
-    console.error('[automations] resume: missing automation', pending.automation_id, error)
+  if (error) {
+    // Leave it claimed: requeueStalledExecutions hands it out again.
+    console.error('[automations] resume: automation lookup failed:', pending.automation_id, error)
+    return
+  }
+  if (!automation) {
     await markPending(pending.id, 'failed')
     return
   }
@@ -771,7 +775,7 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
     case 'send_message': {
       const cfg = step.step_config as SendMessageStepConfig
       if (!args.contactId) throw new Error(tErr('needsContact', { step: 'send_message' }))
-      const text = interpolate(cfg.text, args)
+      const text = await interpolate(cfg.text, args)
       if (!text.trim()) throw new Error(tErr('emptyText'))
       const conversationId = await resolveConversationId(args)
       const { whatsapp_message_id } = await engineSendText({
@@ -881,36 +885,34 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
       // ownership guard, since contact_tags carries no account_id.
       const cfg = step.step_config as TagStepConfig
       if (!args.contactId || !cfg.tag_id) throw new Error(tErr('needsContactAndTag', { step: 'remove_tag' }))
-      await db
+      const { error } = await db
         .from('contact_tags')
         .delete()
         .eq('contact_id', args.contactId)
         .eq('tag_id', cfg.tag_id)
+      assertSaved(error, 'remove_tag')
       return `tag ${cfg.tag_id} removed`
     }
 
     case 'assign_conversation': {
       const cfg = step.step_config as AssignConversationStepConfig
       if (!args.contactId) throw new Error(tErr('needsContact', { step: 'assign_conversation' }))
-      let agentId = cfg.agent_id
       if (cfg.mode === 'round_robin') {
-        // Pick any member of the account. The existing implementation
-        // only ever returned the automation's author; preserving that
-        // shape until a real round-robin algorithm replaces it.
-        const { data: profiles } = await db
-          .from('profiles')
-          .select('user_id')
-          .eq('account_id', args.automation.account_id)
-          .limit(1)
-        agentId = profiles?.[0]?.user_id
+        const { data: picked, error } = await db.rpc('assign_conversation_round_robin', {
+          p_account_id: args.automation.account_id,
+          p_contact_id: args.contactId,
+        })
+        assertSaved(error, 'assign_conversation')
+        return picked ? `assigned to ${picked}` : 'no agent resolved'
       }
-      if (!agentId) return 'no agent resolved'
-      await db
+      if (!cfg.agent_id) return 'no agent resolved'
+      const { error } = await db
         .from('conversations')
-        .update({ assigned_agent_id: agentId })
+        .update({ assigned_agent_id: cfg.agent_id })
         .eq('account_id', args.automation.account_id)
         .eq('contact_id', args.contactId)
-      return `assigned to ${agentId}`
+      assertSaved(error, 'assign_conversation')
+      return `assigned to ${cfg.agent_id}`
     }
 
     case 'update_contact_field': {
@@ -918,7 +920,7 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
       if (!args.contactId) throw new Error(tErr('needsContact', { step: 'update_contact_field' }))
       // Resolve workflow variables ({{ vars.* }}, {{ message.text }}) so custom
       // values can be populated dynamically from the triggering context.
-      const value = interpolate(cfg.value, args)
+      const value = await interpolate(cfg.value, args)
 
       // Custom fields are encoded as `custom:<custom_field_id>`; anything else
       // is a built-in contact column.
@@ -929,24 +931,26 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
         }
         // Defense in depth: the service-role client bypasses RLS, so confirm
         // the field definition belongs to this account before writing.
-        const { data: field } = await db
+        const { data: field, error: fieldError } = await db
           .from('custom_fields')
           .select('id')
           .eq('id', customFieldId)
           .eq('account_id', args.automation.account_id)
           .maybeSingle()
+        assertSaved(fieldError, 'update_contact_field')
         if (!field) {
           return `field ${cfg.field} not writable from automations`
         }
         // Upsert on the table's UNIQUE(contact_id, custom_field_id) so repeated
         // runs overwrite rather than duplicate. Tenancy is enforced above and,
         // for the contact side, by the entry-point ownership guard.
-        await db
+        const { error } = await db
           .from('contact_custom_values')
           .upsert(
             { contact_id: args.contactId, custom_field_id: customFieldId, value },
             { onConflict: 'contact_id,custom_field_id' },
           )
+        assertSaved(error, 'update_contact_field')
         return `custom field updated`
       }
 
@@ -957,11 +961,12 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
       // Defense in depth: scope the service-role write to the account so
       // a future caller that skips the entry-point ownership guard still
       // cannot write across tenants.
-      await db
+      const { error } = await db
         .from('contacts')
         .update({ [cfg.field]: value, updated_at: new Date().toISOString() })
         .eq('id', args.contactId)
         .eq('account_id', args.automation.account_id)
+      assertSaved(error, 'update_contact_field')
       return `${cfg.field} updated`
     }
 
@@ -973,23 +978,25 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
       // created deals consistent with the one-currency-per-account
       // rule (issue #218). Fall back to USD if the row is somehow
       // missing the value (pre-021 forks).
-      const { data: acct } = await db
+      const { data: acct, error: acctError } = await db
         .from('accounts')
         .select('default_currency')
         .eq('id', args.automation.account_id)
         .maybeSingle()
-      await db.from('deals').insert({
+      assertSaved(acctError, 'create_deal')
+      const { error } = await db.from('deals').insert({
         // Tenancy + audit, same split as automation_logs above.
         account_id: args.automation.account_id,
         user_id: args.automation.user_id,
         pipeline_id: cfg.pipeline_id,
         stage_id: cfg.stage_id,
         contact_id: args.contactId,
-        title: interpolate(cfg.title, args),
+        title: await interpolate(cfg.title, args),
         value: cfg.value ?? 0,
         currency: acct?.default_currency ?? 'USD',
         status: 'open',
       })
+      assertSaved(error, 'create_deal')
       return 'deal created'
     }
 
@@ -1003,10 +1010,17 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
       if (!(await isDeliverableUrl(cfg.url))) {
         throw new Error(tErr('destinationNotAllowed'))
       }
-      const body = cfg.body_template ? interpolate(cfg.body_template, args) : JSON.stringify(args.context)
+      const headers = webhookHeaders(cfg.headers)
+      const body = cfg.body_template
+        ? await interpolate(
+            cfg.body_template,
+            args,
+            /json/i.test(headers['content-type']) ? escapeForJsonString : undefined,
+          )
+        : JSON.stringify(args.context)
       const res = await pinnedFetch(cfg.url, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', ...(cfg.headers ?? {}) },
+        headers,
         body,
         // Do NOT follow redirects — a public URL could 3xx-bounce to an
         // internal address, defeating the guard above. Bound the request
@@ -1017,17 +1031,20 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
         if (isBlockedDestinationError(err)) throw new Error(tErr('destinationNotAllowed'))
         throw err
       })
+      // Nothing reads the answer, so let go of the connection.
+      await res.body?.cancel().catch(() => {})
       if (!res.ok) throw new Error(tErr('webhookStatus', { status: String(res.status) }))
       return `webhook ${res.status}`
     }
 
     case 'close_conversation': {
       if (!args.contactId) throw new Error(tErr('needsContact', { step: 'close_conversation' }))
-      await db
+      const { error } = await db
         .from('conversations')
         .update({ status: 'closed', updated_at: new Date().toISOString() })
         .eq('account_id', args.automation.account_id)
         .eq('contact_id', args.contactId)
+      assertSaved(error, 'close_conversation')
       return 'conversation closed'
     }
 
@@ -1039,6 +1056,22 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
 // ------------------------------------------------------------
 // Helpers
 // ------------------------------------------------------------
+
+/** Fail the step on a database error, so its log never claims a change that was not made. */
+function assertSaved(error: { message: string } | null | undefined, step: string): void {
+  if (error) throw new Error(tErr('saveFailed', { step, message: error.message }))
+}
+
+/** Header names are case-insensitive; a custom one replaces the default. */
+function webhookHeaders(custom: Record<string, string> | undefined): Record<string, string> {
+  const headers: Record<string, string> = { 'content-type': 'application/json' }
+  for (const [name, value] of Object.entries(custom ?? {})) headers[name.toLowerCase()] = value
+  return headers
+}
+
+function escapeForJsonString(value: string): string {
+  return JSON.stringify(value).slice(1, -1)
+}
 
 /**
  * Pick the conversation a send-type step should use. Prefer the id the
@@ -1132,8 +1165,11 @@ export function triggerMatches(automation: Automation, ctx: AutomationContext | 
     }
     const haystack = cfg.case_sensitive ? text : text.toLowerCase()
     return cfg.keywords.some((raw) => {
+      // Every message contains an empty keyword.
+      if (!raw.trim()) return false
       const k = cfg.case_sensitive ? raw : raw.toLowerCase()
-      return cfg.match_type === 'exact' ? haystack === k : haystack.includes(k)
+      // Phone keyboards leave a space after a suggested word.
+      return cfg.match_type === 'exact' ? haystack.trim() === k.trim() : haystack.includes(k)
     })
   }
 
@@ -1166,23 +1202,26 @@ async function evaluateCondition(cfg: ConditionStepConfig, args: ExecuteArgs): P
       // contact_tags has no account_id column (its RLS keys off the parent
       // contact), so tenant scoping here relies on the contact-ownership
       // guard in runAutomationsForTrigger.
-      const { count } = await db
+      const { count, error } = await db
         .from('contact_tags')
         .select('id', { count: 'exact', head: true })
         .eq('contact_id', args.contactId)
         .eq('tag_id', cfg.operand)
+      // Without an answer neither branch is right, so stop the run.
+      if (error) throw new Error(error.message)
       return (count ?? 0) > 0
     }
     case 'contact_field': {
       if (!args.contactId || !cfg.operand || !(cfg.value ?? '').trim()) return false
       // Scope to the account so the condition can't be turned into a
       // cross-tenant read oracle via the service-role client.
-      const { data } = await db
+      const { data, error } = await db
         .from('contacts')
         .select(cfg.operand)
         .eq('id', args.contactId)
         .eq('account_id', args.automation.account_id)
         .maybeSingle()
+      if (error) throw new Error(error.message)
       const v = (data as Record<string, unknown> | null)?.[cfg.operand]
       return v != null && String(v) === String(cfg.value)
     }
@@ -1204,13 +1243,40 @@ function waitMs(cfg: WaitStepConfig): number {
   return Math.max(1_000, cfg.amount * unitMs)
 }
 
-function interpolate(s: string, args: ExecuteArgs): string {
-  return s.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_, key) => {
+const PLACEHOLDER = /\{\{\s*([\w.]+)\s*\}\}/g
+const CONTACT_COLUMNS = ['id', 'name', 'phone', 'email', 'company'] as const
+
+/**
+ * Fill in `{{ message.text }}`, `{{ vars.x }}` and `{{ contact.name }}`
+ * style placeholders. `encode` makes a value safe for the format around
+ * it, so a quote in a customer's message cannot break a JSON body.
+ */
+async function interpolate(
+  template: string,
+  args: ExecuteArgs,
+  encode: (value: string) => string = (value) => value,
+): Promise<string> {
+  const contact = /\{\{\s*contact\./.test(template) ? await loadContactVariables(args) : {}
+  return template.replace(PLACEHOLDER, (_, key) => {
     const [ns, prop] = String(key).split('.')
-    if (ns === 'message' && prop === 'text') return String(args.context.message_text ?? '')
-    if (ns === 'vars' && prop) return String(args.context.vars?.[prop] ?? '')
-    return ''
+    let value: unknown
+    if (ns === 'message' && prop === 'text') value = args.context.message_text
+    else if (ns === 'vars' && prop) value = args.context.vars?.[prop]
+    else if (ns === 'contact' && prop) value = contact[prop]
+    return encode(String(value ?? ''))
   })
+}
+
+async function loadContactVariables(args: ExecuteArgs): Promise<Record<string, unknown>> {
+  if (!args.contactId) return {}
+  const { data, error } = await supabaseAdmin()
+    .from('contacts')
+    .select(CONTACT_COLUMNS.join(', '))
+    .eq('id', args.contactId)
+    .eq('account_id', args.automation.account_id)
+    .maybeSingle()
+  if (error) throw new Error(error.message)
+  return (data as Record<string, unknown> | null) ?? {}
 }
 
 async function appendResults(
@@ -1220,23 +1286,14 @@ async function appendResults(
   errorMessage: string | null,
 ) {
   if (!logId) return
-  const db = supabaseAdmin()
-  const { data: existing } = await db
-    .from('automation_logs')
-    .select('steps_executed, status')
-    .eq('id', logId)
-    .single()
-  const merged = [
-    ...((existing?.steps_executed as AutomationLogStepResult[] | undefined) ?? []),
-    ...newItems,
-  ]
-  const update: Record<string, unknown> = { steps_executed: merged }
-  // Only overwrite status on the outermost scope — nested branches pass null.
-  if (status !== null) {
-    update.status = status
-  }
-  if (errorMessage) update.error_message = errorMessage
-  await db.from('automation_logs').update(update).eq('id', logId)
+  const { error } = await supabaseAdmin().rpc('append_automation_log', {
+    p_log_id: logId,
+    p_steps: newItems,
+    // Only the outermost scope owns the status; nested branches pass null.
+    p_status: status,
+    p_error_message: errorMessage,
+  })
+  if (error) console.error('[automations] saving the run log failed:', error.message)
 }
 
 async function finalizeLog(

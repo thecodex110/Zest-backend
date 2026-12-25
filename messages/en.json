@@ -2801,6 +2801,7 @@
       "conversationNotFound": "conversation not found for this account"
     },
     "engine": {
+      "saveFailed": "{step} could not be saved: {message}",
       "needsContact": "{step} needs a contact",
       "emptyText": "send_message has empty text",
       "needsTemplateName": "send_template needs template_name",

@@ -2801,6 +2801,7 @@
       "conversationNotFound": "conversación no encontrada en esta cuenta"
     },
     "engine": {
+      "saveFailed": "no se pudo guardar {step}: {message}",
       "needsContact": "{step} necesita un contacto",
       "emptyText": "send_message tiene el texto vacío",
       "needsTemplateName": "send_template necesita template_name",

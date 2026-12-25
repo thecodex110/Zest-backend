@@ -25,6 +25,9 @@ const h = vi.hoisted(() => ({
     pendingUpdateError: null as { message: string } | null,
     pendingInsertError: null as { message: string } | null,
     pendingInsertErrorsOnce: [] as { message: string; code?: string }[],
+    rpcCalls: [] as { name: string; args: Record<string, unknown> }[],
+    /** Tables whose writes fail, with the error they give. */
+    writeErrors: {} as Record<string, string>,
   },
 }));
 
@@ -57,6 +60,9 @@ vi.mock("./admin-client", () => {
   }) {
     const { table, type } = ops;
     const one = <T,>(rows: T[]) => (ops.single ? rows[0] ?? null : rows);
+    if (type !== "select" && state.writeErrors[table]) {
+      return { data: null, error: { message: state.writeErrors[table] } };
+    }
     if (table === "automation_pending_executions") {
       if (type === "insert" && state.pendingInsertError) {
         return { data: null, error: state.pendingInsertError };
@@ -167,7 +173,20 @@ vi.mock("./admin-client", () => {
         state.fromCalls.push(t);
         return builder(t);
       },
-      rpc: () => Promise.resolve({ error: null }),
+      rpc: (name: string, args: Record<string, unknown>) => {
+        state.rpcCalls.push({ name, args });
+        if (name === "append_automation_log") {
+          state.logUpdates.push({
+            steps_executed: args.p_steps,
+            ...(args.p_status ? { status: args.p_status } : {}),
+            ...(args.p_error_message ? { error_message: args.p_error_message } : {}),
+          });
+        }
+        return Promise.resolve({
+          data: name === "assign_conversation_round_robin" ? "agent-2" : null,
+          error: null,
+        });
+      },
     }),
   };
 });
@@ -208,6 +227,8 @@ beforeEach(() => {
   h.state.pendingUpdateError = null;
   h.state.pendingInsertError = null;
   h.state.pendingInsertErrorsOnce = [];
+  h.state.rpcCalls = [];
+  h.state.writeErrors = {};
   vi.clearAllMocks();
 });
 
@@ -431,6 +452,73 @@ describe("send_webhook — SSRF guard (GHSA-8jqh-598v-rfxc)", () => {
   });
 });
 
+describe("steps that change data", () => {
+  async function runOne(step_type: string, step_config: Record<string, unknown>, context = {}) {
+    h.state.owned = { id: "c1", name: 'Ada "Ace"' } as unknown as { id: string };
+    h.state.automations = [automationWithUpdateStep()];
+    h.state.steps = [
+      { id: "s1", automation_id: "a1", step_type, position: 0, parent_step_id: null, step_config },
+    ];
+    await runAutomationsForTrigger({
+      accountId: ACCOUNT,
+      triggerType: "new_message_received",
+      contactId: "c1",
+      context,
+    });
+    return h.state.logUpdates.at(-1);
+  }
+
+  it.each([
+    ["remove_tag", "contact_tags", { tag_id: "t1" }],
+    ["assign_conversation", "conversations", { mode: "specific", agent_id: "u2" }],
+    ["update_contact_field", "contacts", { field: "company", value: "x" }],
+    ["create_deal", "deals", { pipeline_id: "p1", stage_id: "st1", title: "x" }],
+    ["close_conversation", "conversations", {}],
+  ])("%s fails the run when the database refuses the change", async (type, table, config) => {
+    h.state.writeErrors = { [table]: "violates check constraint" };
+    const log = await runOne(type, config);
+    expect(log).toMatchObject({ status: "failed" });
+    expect(log?.error_message).toContain("violates check constraint");
+  });
+
+  it("shares conversations out through the database for round robin", async () => {
+    const log = await runOne("assign_conversation", { mode: "round_robin" });
+    expect(h.state.rpcCalls).toContainEqual({
+      name: "assign_conversation_round_robin",
+      args: { p_account_id: ACCOUNT, p_contact_id: "c1" },
+    });
+    expect(log).toMatchObject({
+      status: "success",
+      steps_executed: [{ detail: "assigned to agent-2" }],
+    });
+  });
+
+  it("keeps a webhook body valid JSON whatever the customer writes", async () => {
+    const fetchSpy = vi.fn(async (_url: string, _init: RequestInit) => new Response("ok"));
+    vi.stubGlobal("fetch", fetchSpy);
+    try {
+      await runOne(
+        "send_webhook",
+        {
+          url: "https://93.184.216.34/hook",
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+          body_template: '{"id":"{{ contact.id }}","name":"{{contact.name}}","text":"{{ message.text }}"}',
+        },
+        { message_text: 'she said "hi"\nand left \\' },
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const init = fetchSpy.mock.calls[0][1];
+    expect(JSON.parse(String(init.body))).toEqual({
+      id: "c1",
+      name: 'Ada "Ace"',
+      text: 'she said "hi"\nand left \\',
+    });
+    expect(init.headers).toEqual({ "content-type": "application/json; charset=utf-8" });
+  });
+});
+
 function webhookStep(url: string) {
   return {
     id: "s1",
@@ -603,6 +691,16 @@ describe("triggerMatches — keyword_match", () => {
     // and `contains` is the builder's default. `word` is the opt-in fix.
     expect(on(automation({ keywords: ["k"] }), "thanks")).toBe(true);
     expect(on(automation({ keywords: ["cat"] }), "category")).toBe(true);
+  });
+
+  it("ignores spaces around the message and the keyword in `exact`", () => {
+    const a = automation({ keywords: ["Price "], match_type: "exact" });
+    expect(on(a, " price ")).toBe(true);
+    expect(on(a, "price list")).toBe(false);
+  });
+
+  it("never fires on a blank keyword", () => {
+    expect(on(automation({ keywords: ["", "  "] }), "a b")).toBe(false);
   });
 
   it("`word` matches only standalone words", () => {
