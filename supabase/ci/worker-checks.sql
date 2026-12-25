@@ -83,6 +83,22 @@ BEGIN
     RAISE EXCEPTION 'an account whose receipt was sent is listed again';
   END IF;
 
+  -- claim_webhook_events: a claim runs out, and a worker that keeps dying
+  -- on one event does not get it a sixth time.
+  INSERT INTO webhook_events (dedupe_key, event_type, payload, status, attempts, next_retry_at) VALUES
+    ('due', 'message:text', '{}', 'pending', 0, now() - interval '1 second'),
+    ('later', 'message:text', '{}', 'pending', 1, now() + interval '1 minute'),
+    ('running', 'message:text', '{}', 'processing', 1, now() + interval '1 minute'),
+    ('worker died', 'message:text', '{}', 'processing', 1, now() - interval '1 second'),
+    ('kills workers', 'message:text', '{}', 'processing', 5, now() - interval '1 second');
+  IF (SELECT array_agg(dedupe_key ORDER BY dedupe_key) FROM claim_webhook_events(25))
+     IS DISTINCT FROM ARRAY['due', 'worker died'] THEN
+    RAISE EXCEPTION 'claim_webhook_events handed out the wrong events';
+  END IF;
+  IF (SELECT status FROM webhook_events WHERE dedupe_key = 'kills workers') IS DISTINCT FROM 'dead_letter' THEN
+    RAISE EXCEPTION 'an event that keeps killing its worker was not set aside';
+  END IF;
+
   RAISE NOTICE 'worker checks passed';
 END;
 $$;

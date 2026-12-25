@@ -19,6 +19,7 @@ import { reopenClosedConversation } from '@/lib/conversations/reopen'
 import { claimFirstInboundMessage } from '@/lib/conversations/first-inbound'
 import { captureReferralSource } from '@/lib/contacts/referral-source'
 import {
+  signerFingerprint,
   verifyMetaWebhookSignature,
   verifyTokenMatches,
   type WebhookSigner,
@@ -289,7 +290,11 @@ export async function POST(request: Request) {
   if (isAsyncWebhookQueueEnabled()) {
     try {
       const queued = extractQueuedEventsFromWebhookBody(body, rawBody)
-      const { inserted, duplicates } = await enqueueWebhookEvents(supabaseAdmin(), queued)
+      const { inserted, duplicates } = await enqueueWebhookEvents(
+        supabaseAdmin(),
+        queued,
+        signerFingerprint(signer.secret)
+      )
       return NextResponse.json({ status: 'queued', inserted, duplicates }, { status: 200 })
     } catch (err) {
       console.error('[webhook] async queue enqueue failed, falling back to after():', err)

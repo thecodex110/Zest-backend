@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { contactPayloadForMessage, type WaContactPayload } from "./wa-identity";
 
 export const BACKOFF_SECONDS = [30, 120, 600, 3600] as const;
 export const MAX_WEBHOOK_ATTEMPTS = 5;
@@ -50,43 +51,83 @@ export interface QueuedWebhookEventInput {
   dedupeKey: string;
   accountId?: string | null;
   phoneNumberId?: string | null;
+  wabaId?: string | null;
   eventType: string;
   payload: Record<string, unknown>;
 }
 
 /**
- * Idempotent enqueue into `public.webhook_events`.
- * Duplicates are silently ignored (23505) so Meta bursts ACK 200 in <300ms.
+ * Idempotent enqueue into `public.webhook_events`, in one statement so a
+ * burst is either stored whole or not at all. Events already queued are
+ * skipped.
  */
 export async function enqueueWebhookEvents(
   db: SupabaseClient,
   events: QueuedWebhookEventInput[],
+  signerFingerprint: string | null = null,
 ): Promise<{ inserted: number; duplicates: number }> {
-  let inserted = 0;
-  let duplicates = 0;
+  if (events.length === 0) return { inserted: 0, duplicates: 0 };
 
-  for (const evt of events) {
-    const { error } = await db.from("webhook_events").insert({
-      dedupe_key: evt.dedupeKey,
-      account_id: evt.accountId ?? null,
-      phone_number_id: evt.phoneNumberId ?? null,
-      event_type: evt.eventType,
-      payload: evt.payload,
-      status: "pending",
-      attempts: 0,
-      next_retry_at: new Date().toISOString(),
-    });
+  const accountOf = await loadEventAccounts(db, events);
+  const now = Date.now();
+  const { data, error } = await db
+    .from("webhook_events")
+    .upsert(
+      events.map((evt, index) => ({
+        dedupe_key: evt.dedupeKey,
+        account_id: evt.accountId ?? accountOf(evt),
+        phone_number_id: evt.phoneNumberId ?? null,
+        event_type: evt.eventType,
+        payload: evt.payload,
+        signer_fingerprint: signerFingerprint,
+        status: "pending",
+        attempts: 0,
+        next_retry_at: new Date(now).toISOString(),
+        // The worker goes by this, so keep the order Meta sent them in.
+        received_at: new Date(now + index).toISOString(),
+      })),
+      { onConflict: "dedupe_key", ignoreDuplicates: true },
+    )
+    .select("id");
+  if (error) throw error;
+
+  const inserted = data?.length ?? 0;
+  return { inserted, duplicates: events.length - inserted };
+}
+
+/**
+ * Which account each event belongs to, for the failed-deliveries screen.
+ * Only a label: a failed lookup must not stop an event being stored.
+ */
+async function loadEventAccounts(
+  db: SupabaseClient,
+  events: QueuedWebhookEventInput[],
+): Promise<(event: QueuedWebhookEventInput) => string | null> {
+  const accounts = new Map<string, string>();
+  const load = async (column: "phone_number_id" | "waba_id", ids: Set<string>) => {
+    if (ids.size === 0) return;
+    const { data, error } = await db
+      .from("whatsapp_config")
+      .select(`account_id, ${column}`)
+      .in(column, [...ids]);
     if (error) {
-      if ((error as { code?: string }).code === "23505") {
-        duplicates++;
-      } else {
-        throw error;
-      }
-    } else {
-      inserted++;
+      console.error("[webhook-queue] account lookup failed:", error.message);
+      return;
     }
+    for (const row of (data ?? []) as unknown as Record<string, string>[]) {
+      accounts.set(row[column], row.account_id);
+    }
+  };
+
+  const numbers = new Set<string>();
+  const wabas = new Set<string>();
+  for (const evt of events) {
+    if (evt.phoneNumberId) numbers.add(evt.phoneNumberId);
+    else if (evt.wabaId) wabas.add(evt.wabaId);
   }
-  return { inserted, duplicates };
+  await Promise.all([load("phone_number_id", numbers), load("waba_id", wabas)]);
+
+  return (evt) => accounts.get(evt.phoneNumberId ?? evt.wabaId ?? "") ?? null;
 }
 
 interface RawMetaWebhookEntry {
@@ -95,7 +136,13 @@ interface RawMetaWebhookEntry {
     field?: string;
     value?: {
       metadata?: { phone_number_id?: string };
-      messages?: Array<{ id?: string; type?: string }>;
+      contacts?: WaContactPayload[];
+      messages?: Array<{
+        id?: string;
+        type?: string;
+        from?: string;
+        from_user_id?: string;
+      }>;
       statuses?: Array<{ id?: string; status?: string }>;
     };
   }>;
@@ -125,6 +172,7 @@ export function extractQueuedEventsFromWebhookBody(
             rawFallback: JSON.stringify(change),
           }),
           phoneNumberId,
+          wabaId: entry.id,
           eventType: field,
           payload: { entry: [{ id: entry.id, changes: [change] }] },
         });
@@ -135,6 +183,7 @@ export function extractQueuedEventsFromWebhookBody(
       const statuses = change.value?.statuses ?? [];
 
       for (const msg of messages) {
+        const sender = contactPayloadForMessage(msg, change.value?.contacts ?? []);
         out.push({
           dedupeKey: computeWebhookDedupeKey({
             phoneNumberId,
@@ -151,7 +200,12 @@ export function extractQueuedEventsFromWebhookBody(
                 changes: [
                   {
                     ...change,
-                    value: { ...change.value, messages: [msg], statuses: undefined },
+                    value: {
+                      ...change.value,
+                      contacts: sender ? [sender] : undefined,
+                      messages: [msg],
+                      statuses: undefined,
+                    },
                   },
                 ],
               },
@@ -177,7 +231,12 @@ export function extractQueuedEventsFromWebhookBody(
                 changes: [
                   {
                     ...change,
-                    value: { ...change.value, messages: undefined, statuses: [st] },
+                    value: {
+                      ...change.value,
+                      contacts: undefined,
+                      messages: undefined,
+                      statuses: [st],
+                    },
                   },
                 ],
               },
@@ -194,6 +253,7 @@ export function extractQueuedEventsFromWebhookBody(
             rawFallback: rawBody,
           }),
           phoneNumberId,
+          wabaId: entry.id,
           eventType: field,
           payload: { entry: [{ id: entry.id, changes: [change] }] },
         });

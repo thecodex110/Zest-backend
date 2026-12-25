@@ -85,6 +85,27 @@ export function verifyMetaWebhookSignature(
   return { secret: signingSecret, hasOtherApps: secrets.length > 1 }
 }
 
+/**
+ * Names the Meta app behind a signer without revealing its secret, so a
+ * queued delivery can be matched to its app when it is processed later.
+ */
+export function signerFingerprint(secret: string): string {
+  return crypto.createHash('sha256').update(`webhook-signer:${secret}`).digest('hex')
+}
+
+/**
+ * The signer of a queued delivery, or null when its app is no longer in
+ * `META_APP_SECRET`. Deliveries queued without a fingerprint are taken to
+ * come from the first app.
+ */
+export function signerFromFingerprint(fingerprint: string | null | undefined): WebhookSigner | null {
+  const secrets = [...new Set(parseAppSecrets(process.env.META_APP_SECRET))]
+  const secret = fingerprint
+    ? secrets.find((candidate) => signerFingerprint(candidate) === fingerprint)
+    : secrets[0]
+  return secret ? { secret, hasOtherApps: secrets.length > 1 } : null
+}
+
 export function verifyTokenMatches(stored: string, presented: string): boolean {
   const a = crypto.createHash('sha256').update(stored).digest()
   const b = crypto.createHash('sha256').update(presented).digest()

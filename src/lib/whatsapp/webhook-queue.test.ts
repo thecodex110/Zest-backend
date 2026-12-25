@@ -43,44 +43,96 @@ describe("webhook-queue", () => {
     expect(dead.lastError).toBe("fatal error");
   });
 
-  it("deduplicates duplicate inserts cleanly on unique violation 23505", async () => {
-    const seen = new Set<string>();
+  function fakeDb(configs: Record<string, string>[] = []) {
+    const rows: Record<string, unknown>[] = [];
     const db = {
-      from: () => ({
-        insert: async (row: { dedupe_key: string }) => {
-          if (seen.has(row.dedupe_key)) {
-            return { error: { code: "23505", message: "duplicate" } };
-          }
-          seen.add(row.dedupe_key);
-          return { error: null };
-        },
-      }),
-    } as unknown as SupabaseClient;
-
-    const events = extractQueuedEventsFromWebhookBody(
-      {
-        entry: [
-          {
-            id: "waba-1",
-            changes: [
-              {
-                field: "messages",
-                value: {
-                  metadata: { phone_number_id: "pn-1" },
-                  messages: [{ id: "wamid.1", type: "text" }],
-                  statuses: [{ id: "wamid.2", status: "delivered" }],
+      from: (table: string) =>
+        table === "whatsapp_config"
+          ? {
+              select: () => ({
+                in: async (column: string, ids: string[]) => ({
+                  data: configs.filter((c) => ids.includes(c[column])),
+                  error: null,
+                }),
+              }),
+            }
+          : {
+              upsert: (batch: Record<string, unknown>[]) => ({
+                select: async () => {
+                  const fresh = batch.filter(
+                    (row) => !rows.some((r) => r.dedupe_key === row.dedupe_key),
+                  );
+                  rows.push(...fresh);
+                  return { data: fresh.map(() => ({ id: "x" })), error: null };
                 },
-              },
-            ],
-          },
-        ],
-      },
+              }),
+            },
+    } as unknown as SupabaseClient;
+    return { db, rows };
+  }
+
+  function delivery(value: Record<string, unknown>, field = "messages") {
+    return {
+      entry: [
+        { id: "waba-1", changes: [{ field, value: { metadata: { phone_number_id: "pn-1" }, ...value } }] },
+      ],
+    };
+  }
+
+  it("stores a burst once, however often Meta sends it", async () => {
+    const { db } = fakeDb();
+    const events = extractQueuedEventsFromWebhookBody(
+      delivery({
+        messages: [{ id: "wamid.1", type: "text" }],
+        statuses: [{ id: "wamid.2", status: "delivered" }],
+      }),
       "{}",
     );
     expect(events).toHaveLength(2);
-    const first = await enqueueWebhookEvents(db, events);
-    const second = await enqueueWebhookEvents(db, events);
-    expect(first).toEqual({ inserted: 2, duplicates: 0 });
-    expect(second).toEqual({ inserted: 0, duplicates: 2 });
+    expect(await enqueueWebhookEvents(db, events)).toEqual({ inserted: 2, duplicates: 0 });
+    expect(await enqueueWebhookEvents(db, events)).toEqual({ inserted: 0, duplicates: 2 });
+  });
+
+  it("records the account, the signing app and the order of each event", async () => {
+    const { db, rows } = fakeDb([
+      { account_id: "acc-1", phone_number_id: "pn-1", waba_id: "waba-1" },
+    ]);
+    const messages = extractQueuedEventsFromWebhookBody(
+      delivery({ messages: [{ id: "wamid.1" }, { id: "wamid.2" }] }),
+      "{}",
+    );
+    const template = extractQueuedEventsFromWebhookBody(
+      { entry: [{ id: "waba-1", changes: [{ field: "message_template_status_update", value: {} }] }] },
+      "{}",
+    );
+    await enqueueWebhookEvents(db, [...messages, ...template], "fp-1");
+
+    expect(rows.map((row) => row.account_id)).toEqual(["acc-1", "acc-1", "acc-1"]);
+    expect(rows.map((row) => row.signer_fingerprint)).toEqual(["fp-1", "fp-1", "fp-1"]);
+    const times = rows.map((row) => String(row.received_at));
+    expect([...times].sort()).toEqual(times);
+    expect(new Set(times).size).toBe(3);
+  });
+
+  it("queues each message with its own sender only", () => {
+    const ada = { wa_id: "911", profile: { name: "Ada" } };
+    const bob = { wa_id: "922", profile: { name: "Bob" } };
+    const events = extractQueuedEventsFromWebhookBody(
+      delivery({
+        contacts: [ada, bob],
+        messages: [
+          { id: "wamid.1", from: "911" },
+          { id: "wamid.2", from: "911" },
+          { id: "wamid.3", from: "922" },
+        ],
+      }),
+      "{}",
+    );
+    const contacts = events.map(
+      (evt) =>
+        (evt.payload as { entry: { changes: { value: { contacts: unknown[] } }[] }[] }).entry[0]
+          .changes[0].value.contacts,
+    );
+    expect(contacts).toEqual([[ada], [ada], [bob]]);
   });
 });
