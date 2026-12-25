@@ -74,7 +74,7 @@ export async function GET() {
           await admin.from('notifications').insert({
             account_id: accountId,
             user_id: userId,
-            type: 'conversation_assigned',
+            type: 'number_quality',
             title: `WhatsApp quality dropped to ${quality}`,
             body: 'Reduce cold marketing blasts immediately and honor STOP opt-outs to avoid number restriction.',
           })
